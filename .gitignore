@@ -1,0 +1,16 @@
+# Local credentials, account data, and runtime logs
+*.log
+codebuddy-gateway/config.json
+accounts.json
+backups/
+*.local
+
+# Local and generated files
+.DS_Store
+.codebuddy/
+.refs/
+**/node_modules/
+**/target/
+app/dist/
+wbs-src/
+

@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodeBuddy 网关控制台</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c2129;
+    --line: #2d333c;
+    --line-soft: #232931;
+    --text: #e6edf3;
+    --dim: #8b949e;
+    --faint: #6e7681;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+    --accent: #58a6ff;
+    --accent-soft: #1f6feb;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select, textarea { font: inherit; color: inherit; }
+
+  /* ---------- 布局 ---------- */
+  .shell { display: flex; height: 100vh; overflow: hidden; }
+
+  .sidebar {
+    width: 208px; flex: none;
+    background: var(--panel);
+    border-right: 1px solid var(--line);
+    display: flex; flex-direction: column;
+    padding: 18px 10px;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; padding: 4px 8px 18px; }
+  .brand-dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--ok); box-shadow: 0 0 0 3px rgba(63,185,80,.15);
+    flex: none;
+  }
+  .brand-dot.off { background: var(--err); box-shadow: 0 0 0 3px rgba(248,81,73,.15); }
+  .brand-name { font-weight: 600; font-size: 13px; letter-spacing: .2px; }
+  .brand-sub { font-size: 11px; color: var(--faint); margin-top: 1px; }
+
+  .nav { display: flex; flex-direction: column; gap: 2px; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 11px; border-radius: 7px;
+    color: var(--dim); cursor: pointer; border: 0; background: transparent;
+    text-align: left; width: 100%; transition: background .12s, color .12s;
+  }
+  .nav-item:hover { background: var(--panel-2); color: var(--text); }
+  .nav-item.on { background: var(--panel-2); color: var(--text); font-weight: 500; }
+  .nav-item.on::before {
+    content: ""; position: absolute; left: 0; width: 2px; height: 16px;
+    background: var(--accent); border-radius: 2px;
+  }
+  .nav-item { position: relative; }
+  .nav-ico { width: 16px; text-align: center; opacity: .85; font-size: 13px; }
+  .nav-badge {
+    margin-left: auto; font-size: 10px; font-family: var(--mono);
+    background: var(--line); color: var(--dim); padding: 1px 6px; border-radius: 20px;
+  }
+
+  .side-foot { margin-top: auto; padding: 10px 8px 2px; font-size: 11px; color: var(--faint); }
+  .side-foot a { color: var(--faint); text-decoration: none; }
+  .side-foot a:hover { color: var(--accent); }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .topbar {
+    height: 56px; flex: none;
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 14px;
+    padding: 0 22px;
+    background: rgba(13,17,23,.85); backdrop-filter: blur(8px);
+  }
+  .topbar h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .topbar .spacer { flex: 1; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11px; font-family: var(--mono);
+    padding: 4px 9px; border-radius: 20px;
+    background: var(--panel-2); border: 1px solid var(--line); color: var(--dim);
+    white-space: nowrap;
+  }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+  .pill .dot.warn { background: var(--warn); }
+  .pill .dot.err { background: var(--err); }
+
+  .btn {
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    padding: 6px 13px; border-radius: 7px; cursor: pointer; font-size: 13px;
+    transition: background .12s, border-color .12s, opacity .12s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #252b34; border-color: #3d444d; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.primary { background: var(--accent-soft); border-color: var(--accent-soft); color: #fff; }
+  .btn.primary:hover { background: #2e7ad3; border-color: #2e7ad3; }
+  .btn.sm { padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+
+  .view { flex: 1; overflow-y: auto; padding: 22px; display: none; }
+  .view.on { display: block; }
+  .view::-webkit-scrollbar, .scroll::-webkit-scrollbar { width: 9px; height: 9px; }
+  .view::-webkit-scrollbar-thumb, .scroll::-webkit-scrollbar-thumb {
+    background: #30363d; border-radius: 5px; border: 2px solid var(--bg);
+  }
+
+  /* ---------- 卡片 ---------- */
+  .grid { display: grid; gap: 14px; }
+  .grid.k4 { grid-template-columns: repeat(auto-fit, minmax(178px, 1fr)); }
+  .grid.k2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 16px 18px;
+  }
+  .card.tight { padding: 13px 15px; }
+  .card-label { font-size: 11px; color: var(--faint); letter-spacing: .3px; margin-bottom: 7px; }
+  .card-value { font-size: 25px; font-weight: 600; font-family: var(--mono); letter-spacing: -.5px; line-height: 1.15; }
+  .card-value small { font-size: 13px; color: var(--dim); font-weight: 400; margin-left: 3px; }
+  .card-hint { font-size: 11.5px; color: var(--faint); margin-top: 5px; }
+
+  h2.section {
+    font-size: 12px; font-weight: 600; color: var(--dim);
+    letter-spacing: .3px;
+    margin: 26px 0 11px;
+  }
+  h2.section:first-child { margin-top: 0; }
+
+  /* ---------- 表格 ---------- */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th {
+    text-align: left; font-size: 11px; font-weight: 500; color: var(--faint);
+    letter-spacing: .3px;
+    padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: rgba(255,255,255,.022); }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .dim { color: var(--dim); }
+  .faint { color: var(--faint); }
+  .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  .tag {
+    display: inline-block; font-size: 10.5px; font-family: var(--mono);
+    padding: 1px 7px; border-radius: 20px; border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .tag.ok { color: var(--ok); background: rgba(63,185,80,.1); border-color: rgba(63,185,80,.25); }
+  .tag.err { color: var(--err); background: rgba(248,81,73,.1); border-color: rgba(248,81,73,.25); }
+  .tag.warn { color: var(--warn); background: rgba(210,153,34,.1); border-color: rgba(210,153,34,.25); }
+  .tag.info { color: var(--accent); background: rgba(88,166,255,.1); border-color: rgba(88,166,255,.25); }
+  .tag.mute { color: var(--faint); background: var(--panel-2); border-color: var(--line); }
+
+  /* ---------- 对话 ---------- */
+  .chat-wrap { display: flex; flex-direction: column; height: calc(100vh - 56px - 44px); max-height: 900px; }
+  .chat-log {
+    flex: 1; overflow-y: auto; padding: 4px 2px 12px;
+    display: flex; flex-direction: column; gap: 13px;
+  }
+  .msg { display: flex; gap: 11px; max-width: 100%; }
+  .msg.me { flex-direction: row-reverse; }
+  .avatar {
+    width: 26px; height: 26px; flex: none; border-radius: 7px;
+    display: grid; place-items: center; font-size: 12px;
+    background: var(--panel-2); border: 1px solid var(--line);
+  }
+  .msg.me .avatar { background: var(--accent-soft); border-color: var(--accent-soft); }
+  .bubble {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px 13px;
+    white-space: pre-wrap; word-break: break-word; max-width: calc(100% - 48px);
+    line-height: 1.62;
+  }
+  .msg.me .bubble { background: #1b2838; border-color: #23405f; }
+  .bubble .meta { font-size: 10.5px; color: var(--faint); font-family: var(--mono); margin-top: 7px; }
+  .bubble.err { border-color: rgba(248,81,73,.4); background: rgba(248,81,73,.06); }
+  .bubble .cursor {
+    display: inline-block; width: 7px; height: 14px; background: var(--accent);
+    vertical-align: -2px; animation: blink 1s steps(1) infinite; border-radius: 1px;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .chat-bar {
+    border-top: 1px solid var(--line); padding-top: 12px;
+    display: flex; gap: 9px; align-items: flex-end;
+  }
+  .chat-bar textarea {
+    flex: 1; resize: none; min-height: 42px; max-height: 160px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 9px;
+    padding: 10px 13px; line-height: 1.5; outline: none;
+    transition: border-color .12s;
+  }
+  .chat-bar textarea:focus { border-color: var(--accent-soft); }
+  .chat-opts { display: flex; gap: 7px; align-items: center; margin-bottom: 9px; flex-wrap: wrap; }
+  select, input[type=text], input[type=number] {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 7px;
+    padding: 6px 9px; outline: none; font-size: 13px;
+  }
+  select:focus, input:focus { border-color: var(--accent-soft); }
+  .switch { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--dim); cursor: pointer; user-select: none; }
+  .switch input { accent-color: var(--accent-soft); }
+
+  /* ---------- 日志 ---------- */
+  .log-list { display: flex; flex-direction: column; gap: 1px; }
+  .log-row {
+    display: grid; grid-template-columns: 74px 1fr auto; gap: 12px;
+    padding: 8px 11px; border-radius: 6px; font-size: 12.5px; align-items: center;
+  }
+  .log-row:hover { background: var(--panel); }
+  .log-time { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .log-main { min-width: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .log-trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .empty { text-align: center; padding: 46px 20px; color: var(--faint); font-size: 13px; }
+  .empty .big { font-size: 26px; margin-bottom: 10px; opacity: .5; }
+
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 8px 18px; font-size: 13px; }
+  .kv dt { color: var(--faint); }
+  .kv dd { margin: 0; font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+
+  .toast {
+    position: fixed; bottom: 22px; left: 50%; transform: translate(-50%, 20px);
+    background: #21262d; border: 1px solid #3d444d; color: var(--text);
+    padding: 10px 17px; border-radius: 9px; font-size: 13px;
+    opacity: 0; pointer-events: none; transition: all .2s; z-index: 90;
+    box-shadow: 0 8px 26px rgba(0,0,0,.45);
+  }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); }
+  .toast.err { border-color: rgba(248,81,73,.5); }
+  .toast.ok { border-color: rgba(63,185,80,.5); }
+
+  @media (max-width: 780px) {
+    .sidebar { width: 60px; padding: 16px 7px; }
+    .brand-name, .brand-sub, .nav-item span:not(.nav-ico), .side-foot { display: none; }
+    .nav-item { justify-content: center; }
+    .view { padding: 15px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-dot" id="liveDot"></div>
+      <div>
+        <div class="brand-name">CodeBuddy 网关</div>
+        <div class="brand-sub" id="brandSub">连接中…</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav">
+      <button class="nav-item on" data-view="overview"><span class="nav-ico">◈</span><span>概览</span></button>
+      <button class="nav-item" data-view="accounts"><span class="nav-ico">◉</span><span>账号池</span><span class="nav-badge" id="badgeAccounts">–</span></button>
+      <button class="nav-item" data-view="models"><span class="nav-ico">▤</span><span>模型</span><span class="nav-badge" id="badgeModels">–</span></button>
+      <button class="nav-item" data-view="chat"><span class="nav-ico">✎</span><span>对话测试</span></button>
+      <button class="nav-item" data-view="logs"><span class="nav-ico">≡</span><span>请求日志</span></button>
+      <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span><span>设置</span></button>
+    </nav>
+    <div class="side-foot">
+      <a href="/health" target="_blank">健康检查</a> · <a href="/v1/models" target="_blank">模型 API</a>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <h1 id="viewTitle">概览</h1>
+      <div class="spacer"></div>
+      <span class="pill" id="pillPort">—</span>
+      <span class="pill" id="pillAuth">—</span>
+      <button class="btn sm" id="btnRefresh">刷新</button>
+    </header>
+
+    <!-- 概览 -->
+    <section class="view on" id="view-overview">
+      <div class="grid k4">
+        <div class="card tight">
+          <div class="card-label">请求总数</div>
+          <div class="card-value" id="sRequests">0</div>
+          <div class="card-hint" id="sRequestsHint">成功 0 · 失败 0</div>
+        </div>
+        <div class="card tight">
+          <div class="card-label">Token 用量</div>
+          <div class="card-value" id="sTokens">0</div>
+          <div class="card-hint" id="sTokensHint">输入 0 · 输出 0</div>
+        </div>
+        <div class="card tight">
+          <div class="card-label">可用账号</div>
+          <div class="card-value" id="sAccounts">0</div>
+          <div class="card-hint" id="sAccountsHint">—</div>
+        </div>
+        <div class="card tight">
+          <div class="card-label">已运行</div>
+          <div class="card-value" id="sUptime">—</div>
+          <div class="card-hint" id="sUptimeHint">—</div>
+        </div>
+      </div>
+
+      <h2 class="section">账号冷却与轮换</h2>
+      <div class="grid k4" id="cooldownGrid"></div>
+
+      <h2 class="section">接入方式</h2>
+      <div class="card">
+        <div class="kv">
+          <dt>Claude Code</dt>
+          <dd>ANTHROPIC_BASE_URL=<span id="epAnth"></span></dd>
+          <dt>CC Switch</dt>
+          <dd>Base URL 填 <span id="epBase"></span>，API Key 填 <span id="epKey"></span></dd>
+          <dt>OpenAI 客户端</dt>
+          <dd><span id="epOpenAI"></span>/chat/completions</dd>
+          <dt>默认模型</dt>
+          <dd><span id="epModel"></span></dd>
+        </div>
+      </div>
+    </section>
+
+    <!-- 账号池 -->
+    <section class="view" id="view-accounts">
+      <div class="card" style="padding:0;overflow:hidden">
+        <table>
+          <thead>
+            <tr>
+              <th>账号</th><th>状态</th><th class="num">成功</th><th class="num">失败</th>
+              <th>最近使用</th><th>最近错误</th>
+            </tr>
+          </thead>
+          <tbody id="accountRows"></tbody>
+        </table>
+      </div>
+      <h2 class="section">说明</h2>
+      <div class="card tight">
+        <div class="dim" style="font-size:12.5px;line-height:1.75">
+          token 直接读 <span class="mono">~/.wb-switch/accounts.json</span>，切账号不用重启网关。<br>
+          遇到 429 / 401 / 5xx 或业务码 <span class="mono">6004</span>（额度用尽）会自动换下一个号，
+          失败账号冷却 60 秒。
+        </div>
+      </div>
+    </section>
+
+    <!-- 模型 -->
+    <section class="view" id="view-models">
+      <div class="card" style="padding:0;overflow:hidden">
+        <table>
+          <thead>
+            <tr><th>模型 ID</th><th class="num">调用次数</th><th class="num">Token</th><th>状态</th><th></th></tr>
+          </thead>
+          <tbody id="modelRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 对话 -->
+    <section class="view" id="view-chat">
+      <div class="chat-wrap">
+        <div class="chat-log" id="chatLog">
+          <div class="empty">
+            <div class="big">✎</div>
+            选个模型，发条消息试试这条链路通不通。
+          </div>
+        </div>
+        <div>
+          <div class="chat-opts">
+            <select id="chatModel"></select>
+            <select id="chatProtocol">
+              <option value="openai">OpenAI 协议</option>
+              <option value="anthropic">Anthropic 协议</option>
+            </select>
+            <label class="switch"><input type="checkbox" id="chatStream" checked>流式</label>
+            <div class="spacer" style="flex:1"></div>
+            <button class="btn sm" id="btnClearChat">清空</button>
+          </div>
+          <div class="chat-bar">
+            <textarea id="chatInput" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+            <button class="btn primary" id="btnSend" style="height:42px">发送</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 日志 -->
+    <section class="view" id="view-logs">
+      <div class="card" style="padding:6px 8px">
+        <div class="log-list" id="logList"></div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view" id="view-settings">
+      <h2 class="section">运行配置</h2>
+      <div class="card">
+        <div style="display:flex;flex-direction:column;gap:15px;max-width:430px">
+          <label style="display:flex;flex-direction:column;gap:6px">
+            <span class="card-label" style="margin:0">默认模型</span>
+            <select id="setModel"></select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:6px">
+            <span class="card-label" style="margin:0">思考内容</span>
+            <select id="setReasoning">
+              <option value="drop">丢弃（推荐，客户端不认思考块）</option>
+              <option value="text">并入正文</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:6px">
+            <span class="card-label" style="margin:0">单请求最多换号次数</span>
+            <input type="number" id="setAttempts" min="1" max="16">
+          </label>
+          <div>
+            <button class="btn primary" id="btnSaveConfig">保存配置</button>
+            <span class="faint" style="font-size:12px;margin-left:10px">写入 config.json，模型与思考方式立即生效</span>
+          </div>
+        </div>
+      </div>
+
+      <h2 class="section">服务信息</h2>
+      <div class="card">
+        <div class="kv" id="serviceInfo"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const state = { overview: null, view: 'overview', chatBusy: false, logs: [] };
+
+  const TITLES = {
+    overview: '概览', accounts: '账号池', models: '模型',
+    chat: '对话测试', logs: '请求日志', settings: '设置',
+  };
+
+  /* ---------------- 工具 ---------------- */
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+
+  const fmtNum = n => {
+    const v = Number(n) || 0;
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+    if (v >= 1e4) return (v / 1e3).toFixed(1) + 'K';
+    return v.toLocaleString('en-US');
+  };
+
+  const fmtDuration = ms => {
+    const s = Math.floor((Number(ms) || 0) / 1000);
+    const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600);
+    const m = Math.floor(s % 3600 / 60), sec = s % 60;
+    if (d) return `${d}d ${h}h`;
+    if (h) return `${h}h ${m}m`;
+    if (m) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  };
+
+  const fmtAgo = ts => {
+    if (!ts) return '—';
+    const diff = Date.now() - ts;
+    if (diff < 5000) return '刚刚';
+    if (diff < 60000) return Math.floor(diff / 1000) + ' 秒前';
+    if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+    if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
+    return Math.floor(diff / 86400000) + ' 天前';
+  };
+
+  const fmtClock = ts => {
+    const d = new Date(ts);
+    const p = n => String(n).padStart(2, '0');
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+
+  let toastTimer;
+  function toast(msg, kind) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast on' + (kind ? ' ' + kind : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = 'toast'; }, 2600);
+  }
+
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = { error: text.slice(0, 200) }; }
+    if (!res.ok) throw new Error(data.error?.message || data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  /* ---------------- 导航 ---------------- */
+  $('nav').addEventListener('click', e => {
+    const btn = e.target.closest('.nav-item');
+    if (!btn) return;
+    const view = btn.dataset.view;
+    state.view = view;
+    document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('on', b === btn));
+    document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + view));
+    $('viewTitle').textContent = TITLES[view] || view;
+    if (view === 'logs') renderLogs();
+    if (view === 'chat') setTimeout(() => $('chatInput').focus(), 60);
+  });
+
+  /* ---------------- 概览 ---------------- */
+  function renderOverview(d) {
+    $('sRequests').textContent = fmtNum(d.stats.requests);
+    $('sRequestsHint').textContent = `成功 ${fmtNum(d.stats.ok)} · 失败 ${fmtNum(d.stats.failed)}`;
+    $('sTokens').textContent = fmtNum(d.stats.promptTokens + d.stats.completionTokens);
+    $('sTokensHint').textContent = `输入 ${fmtNum(d.stats.promptTokens)} · 输出 ${fmtNum(d.stats.completionTokens)}`;
+
+    const usable = d.accounts.filter(a => !a.cooling).length;
+    $('sAccounts').textContent = usable;
+    $('sAccountsHint').textContent = usable === d.accounts.length
+      ? `共 ${d.accounts.length} 个，全部可用`
+      : `共 ${d.accounts.length} 个，${d.accounts.length - usable} 个冷却中`;
+
+    $('sUptime').textContent = fmtDuration(d.uptimeMs);
+    $('sUptimeHint').textContent = '启动于 ' + new Date(d.startedAt).toLocaleString('zh-CN', { hour12: false });
+
+    const origin = `${location.protocol}//${location.host}`;
+    $('epAnth').textContent = origin;
+    $('epBase').textContent = origin;
+    $('epKey').textContent = d.authEnabled ? '（见 config.json）' : 'dummy';
+    $('epOpenAI').textContent = origin + '/v1';
+    $('epModel').textContent = d.defaultModel;
+
+    // 冷却卡片
+    const grid = $('cooldownGrid');
+    if (!d.accounts.length) {
+      grid.innerHTML = `<div class="card tight"><div class="dim">未读到账号池，检查 ~/.wb-switch/accounts.json</div></div>`;
+    } else {
+      grid.innerHTML = d.accounts.map(a => `
+        <div class="card tight">
+          <div style="display:flex;align-items:center;gap:7px;margin-bottom:6px">
+            <span class="tag ${a.cooling ? 'err' : a.active ? 'ok' : 'mute'}">${a.cooling ? '冷却' : a.active ? '当前' : '就绪'}</span>
+            <span class="mono log-trunc" style="font-size:12px">${esc(a.label || a.id)}</span>
+          </div>
+          <div class="card-hint" style="margin:0">
+            ${a.cooling ? `${a.cooldownLeft}s 后恢复` : `成功 ${a.ok} · 失败 ${a.failed}`}
+          </div>
+        </div>`).join('');
+    }
+
+    $('badgeAccounts').textContent = d.accounts.length;
+    $('badgeModels').textContent = d.models.length;
+    $('pillPort').textContent = `${d.host}:${d.port}`;
+    $('pillAuth').innerHTML = d.authEnabled
+      ? '<span class="dot warn"></span>鉴权开启'
+      : '<span class="dot"></span>仅回环';
+    $('liveDot').className = 'brand-dot';
+    $('brandSub').textContent = `${d.accounts.length} 账号 · ${d.models.length} 模型`;
+
+    // 设置面板回填：用户正在设置页编辑时不覆盖，避免把刚改的值冲掉
+    if (state.view !== 'settings') {
+      fillSelect($('setModel'), d.models.map(m => m.id), d.defaultModel);
+      $('setReasoning').value = d.reasoning;
+      $('setAttempts').value = d.maxAttempts;
+    }
+
+    // 服务信息
+    $('serviceInfo').innerHTML = [
+      ['服务', 'codebuddy-gateway ' + d.version],
+      ['上游', d.upstream],
+      ['监听', `${d.host}:${d.port}`],
+      ['默认模型', d.defaultModel],
+      ['思考内容', d.reasoning === 'drop' ? '丢弃' : '并入正文'],
+      ['换号上限', d.maxAttempts + ' 次'],
+      ['鉴权', d.authEnabled ? '开启' : '关闭（仅本机）'],
+      ['轮换次数', d.stats.rotated],
+    ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+  }
+
+  function fillSelect(sel, values, current) {
+    const prev = sel.value;
+    sel.innerHTML = values.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+    sel.value = values.includes(prev) ? prev : (current || values[0] || '');
+  }
+
+  function renderAccounts(d) {
+    const body = $('accountRows');
+    if (!d.accounts.length) {
+      body.innerHTML = `<tr><td colspan="6"><div class="empty">没有读到账号。检查 <span class="mono">~/.wb-switch/accounts.json</span></div></td></tr>`;
+      return;
+    }
+    body.innerHTML = d.accounts.map(a => `
+      <tr>
+        <td class="mono">${esc(a.label || a.id)}</td>
+        <td><span class="tag ${a.cooling ? 'err' : a.active ? 'ok' : 'mute'}">${a.cooling ? `冷却 ${a.cooldownLeft}s` : a.active ? '当前使用' : '就绪'}</span></td>
+        <td class="num">${a.ok}</td>
+        <td class="num">${a.failed}</td>
+        <td class="dim">${fmtAgo(a.lastUsed)}</td>
+        <td class="dim mono log-trunc" style="max-width:230px">${esc(a.lastError || '—')}</td>
+      </tr>`).join('');
+  }
+
+  function renderModels(d) {
+    const body = $('modelRows');
+    const sorted = [...d.models].sort((a, b) => b.calls - a.calls || a.id.localeCompare(b.id));
+    body.innerHTML = sorted.map(m => `
+      <tr>
+        <td class="mono">${esc(m.id)}${m.id === d.defaultModel ? ' <span class="tag info">默认</span>' : ''}</td>
+        <td class="num">${m.calls}</td>
+        <td class="num dim">${m.tokens ? fmtNum(m.tokens) : '—'}</td>
+        <td><span class="tag ${m.calls ? 'ok' : 'mute'}">${m.calls ? '已用' : '未用'}</span></td>
+        <td style="text-align:right"><button class="btn sm" data-probe="${esc(m.id)}">测速</button></td>
+      </tr>`).join('');
+
+    fillSelect($('chatModel'), d.models.map(m => m.id), d.defaultModel);
+  }
+
+  async function probe(model, btn) {
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = '测试中';
+    try {
+      const r = await api('/api/probe', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+      if (r.ok) {
+        btn.textContent = `${r.ms}ms`;
+        btn.classList.add('primary');
+        toast(`${model} 可用 · ${r.ms}ms · 账号 ${r.account}`, 'ok');
+      } else {
+        btn.textContent = '失败';
+        toast(`${model} 不可用：${r.error}`, 'err');
+      }
+    } catch (err) {
+      btn.textContent = '失败';
+      toast(err.message, 'err');
+    } finally {
+      setTimeout(() => {
+        btn.disabled = false;
+        if (btn.textContent !== old) btn.textContent = old;
+        btn.classList.remove('primary');
+      }, 4000);
+    }
+  }
+
+  $('modelRows').addEventListener('click', e => {
+    const btn = e.target.closest('[data-probe]');
+    if (btn) probe(btn.dataset.probe, btn);
+  });
+
+  /* ---------------- 日志 ---------------- */
+  function renderLogs() {
+    const logs = state.logs;
+    const el = $('logList');
+    if (!logs.length) {
+      el.innerHTML = `<div class="empty"><div class="big">≡</div>还没有请求。去「对话测试」发一条，或从客户端调一次。</div>`;
+      return;
+    }
+    el.innerHTML = logs.map(l => `
+      <div class="log-row">
+        <span class="log-time">${fmtClock(l.at)}</span>
+        <span class="log-main">
+          <span class="tag ${l.status === 'ok' ? 'ok' : l.status === 'error' ? 'err' : 'warn'}">${l.status === 'ok' ? '200' : l.status === 'error' ? 'ERR' : '…'}</span>
+          <span class="tag ${l.protocol === 'anthropic' ? 'info' : 'mute'}">${l.protocol}</span>
+          <span class="mono">${esc(l.model)}</span>
+          ${l.stream ? '<span class="tag mute">stream</span>' : ''}
+          <span class="faint mono" style="font-size:11px">${l.messages} msg${l.account ? ' · ' + esc(l.account) : ''}</span>
+          ${l.error ? `<span class="tag err log-trunc" style="max-width:280px">${esc(l.error)}</span>` : ''}
+        </span>
+        <span class="faint mono" style="font-size:11px;white-space:nowrap">
+          ${l.completionTokens || l.promptTokens ? fmtNum(l.promptTokens + l.completionTokens) + ' tok · ' : ''}${l.ms}ms
+        </span>
+      </div>`).join('');
+  }
+
+  /* ---------------- 对话 ---------------- */
+  function bubble(role, text, meta, isErr) {
+    const log = $('chatLog');
+    if (log.querySelector('.empty')) log.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.className = 'msg' + (role === 'me' ? ' me' : '');
+    // 光标只属于正在流式输出的 AI 气泡
+    wrap.innerHTML = `
+      <div class="avatar">${role === 'me' ? '你' : '◈'}</div>
+      <div class="bubble${isErr ? ' err' : ''}">${text}</div>`;
+    if (meta) {
+      const m = document.createElement('div');
+      m.className = 'meta';
+      m.textContent = meta;
+      wrap.querySelector('.bubble').appendChild(m);
+    }
+    log.appendChild(wrap);
+    log.scrollTop = log.scrollHeight;
+    return wrap.querySelector('.bubble');
+  }
+
+  async function send() {
+    if (state.chatBusy) return;
+    const input = $('chatInput');
+    const text = input.value.trim();
+    if (!text) return;
+
+    const model = $('chatModel').value;
+    const protocol = $('chatProtocol').value;
+    const stream = $('chatStream').checked;
+
+    input.value = '';
+    input.style.height = 'auto';
+    bubble('me', esc(text));
+    state.chatBusy = true;
+    $('btnSend').disabled = true;
+
+    const started = Date.now();
+    let el = null;
+    let acc = '';
+
+    try {
+      if (!stream) {
+        el = bubble('ai', '<span class="faint">思考中…</span>');
+        const body = protocol === 'anthropic'
+          ? { model, max_tokens: 4096, messages: [{ role: 'user', content: text }] }
+          : { model, messages: [{ role: 'user', content: text }] };
+        const path = protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions';
+        const r = await api(path, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        acc = protocol === 'anthropic'
+          ? (r.content || []).filter(b => b.type === 'text').map(b => b.text).join('')
+          : (r.choices?.[0]?.message?.content || '');
+        const u = r.usage || {};
+        const meta = `${Date.now() - started}ms · ${(u.output_tokens ?? u.completion_tokens ?? 0)} tok 输出`;
+        el.innerHTML = esc(acc || '(空回复)') + `<div class="meta">${esc(meta)}</div>`;
+        return;
+      }
+
+      el = bubble('ai', '');
+      // 流式期间给这个 AI 气泡挂一个光标，结束再摘掉
+      const cursor = document.createElement('span');
+      cursor.className = 'cursor';
+      el.appendChild(cursor);
+      const body = protocol === 'anthropic'
+        ? { model, max_tokens: 4096, stream: true, messages: [{ role: 'user', content: text }] }
+        : { model, stream: true, messages: [{ role: 'user', content: text }] };
+      const path = protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions';
+
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const t = await res.text();
+        throw new Error(t.slice(0, 300));
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let tokens = 0;
+
+      const paint = () => {
+        el.innerHTML = esc(acc || '…');
+        el.appendChild(cursor);
+        $('chatLog').scrollTop = $('chatLog').scrollHeight;
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          const s = line.trim();
+          if (!s.startsWith('data:')) continue;
+          const payload = s.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let j;
+          try { j = JSON.parse(payload); } catch { continue; }
+          if (protocol === 'anthropic') {
+            if (j.type === 'content_block_delta' && j.delta?.type === 'text_delta') {
+              acc += j.delta.text;
+              paint();
+            }
+            if (j.type === 'message_delta' && j.usage) tokens = j.usage.output_tokens || tokens;
+          } else {
+            const d = j.choices?.[0]?.delta || {};
+            if (d.content) { acc += d.content; paint(); }
+            if (j.usage?.completion_tokens) tokens = j.usage.completion_tokens;
+          }
+        }
+      }
+      if (cursor.parentNode) cursor.remove();
+      el.innerHTML = esc(acc || '(空回复)');
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = `${Date.now() - started}ms · ${tokens} tok 输出`;
+      el.appendChild(meta);
+    } catch (err) {
+      if (el) {
+        el.classList.add('err');
+        el.innerHTML = esc(acc || '') + `<div class="meta">错误：${esc(err.message)}</div>`;
+      } else {
+        bubble('ai', esc(err.message), null, true);
+      }
+    } finally {
+      state.chatBusy = false;
+      $('btnSend').disabled = false;
+      $('chatInput').focus();
+    }
+  }
+
+  $('btnSend').addEventListener('click', send);
+  $('chatInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  $('chatInput').addEventListener('input', e => {
+    e.target.style.height = 'auto';
+    e.target.style.height = Math.min(e.target.scrollHeight, 160) + 'px';
+  });
+  $('btnClearChat').addEventListener('click', () => {
+    $('chatLog').innerHTML = `<div class="empty"><div class="big">✎</div>选个模型，发条消息试试这条链路通不通。</div>`;
+  });
+
+  /* ---------------- 设置 ---------------- */
+  $('btnSaveConfig').addEventListener('click', async () => {
+    const btn = $('btnSaveConfig');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          defaultModel: $('setModel').value,
+          reasoning: $('setReasoning').value,
+          maxAttempts: Number($('setAttempts').value),
+        }),
+      });
+      // 用服务端确认的值回填，避免表单与真实配置不一致
+      $('setModel').value = r.config.defaultModel;
+      $('setReasoning').value = r.config.reasoning;
+      $('setAttempts').value = r.config.maxAttempts;
+      toast('配置已保存', 'ok');
+      await refresh();
+    } catch (err) {
+      toast('保存失败：' + err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  /* ---------------- 刷新循环 ---------------- */
+  async function refresh() {
+    try {
+      const [ov, lg] = await Promise.all([api('/api/overview'), api('/api/logs')]);
+      state.overview = ov;
+      state.logs = lg.logs || [];
+      renderOverview(ov);
+      renderAccounts(ov);
+      renderModels(ov);
+      if (state.view === 'logs') renderLogs();
+      return true;
+    } catch (err) {
+      $('liveDot').className = 'brand-dot off';
+      $('brandSub').textContent = '连接失败';
+      return false;
+    }
+  }
+
+  $('btnRefresh').addEventListener('click', async () => {
+    const ok = await refresh();
+    toast(ok ? '已刷新' : '连接失败', ok ? 'ok' : 'err');
+  });
+
+  refresh();
+  setInterval(() => {
+    if (state.view !== 'chat') refresh();
+  }, 3000);
+
+  // 时间类字段每 10 秒重绘一次，让"秒前"和冷却倒计时动起来
+  setInterval(() => {
+    if (state.overview && state.view !== 'chat') {
+      renderOverview(state.overview);
+      renderAccounts(state.overview);
+    }
+  }, 10000);
+})();
+</script>
+</body>
+</html>
