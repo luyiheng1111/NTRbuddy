@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link2, RotateCw } from "lucide-react";
+import { CircleAlert, Link2, RotateCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -110,6 +110,7 @@ export function VscodeSessionSyncSection({
   }, [open, account, loggedIn, reloadToken, fetchPreview]);
 
   const groups = preview?.groups ?? [];
+  const warnings = preview?.warnings ?? [];
   // 插件侧没有档位能力探测，正常不会出现 supported=false；保留兜底以免渲染空 tab。
   const unsupported = Boolean(preview && (!preview.supported || preview.storeStatus === "unsupported"));
   const targetLabel = account ? displayName(account) : "目标账号";
@@ -177,6 +178,17 @@ export function VscodeSessionSyncSection({
           )}
         >
           <p className="text-center text-xs text-muted-foreground">{loggedOutHint}</p>
+        </div>
+      )}
+
+      {!pending && loggedIn && warnings.length > 0 && (
+        <div className="space-y-2">
+          {warnings.map((warning) => (
+            <div key={warning} className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+              <CircleAlert className="mt-0.5 size-4 shrink-0" />
+              <p>{warning}</p>
+            </div>
+          ))}
         </div>
       )}
 

@@ -1,6 +1,6 @@
 [package]
 name = "codebuddy-ntr"
-version = "0.1.63"
+version = "0.1.67"
 description = "codebuddy-ntr —— CodeBuddy 官方模型双协议网关桌面工具（Rust/Tauri 版）"
 authors = ["lyh"]
 edition = "2021"

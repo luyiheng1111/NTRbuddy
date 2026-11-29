@@ -804,17 +804,43 @@ pub fn links_preview(source_uid: &str, target_acc: &Value, variant: WbVariant) -
     let paths = link_paths();
     let store = match session_link::load_store(&paths) { StoreState::Ready(s)=>s, StoreState::Missing=>return Ok(json!({"supported":true,"storeStatus":"missing","sourceUid":source_uid,"targetUid":target_uid,"groups":[]})), StoreState::Unavailable(e)=>return Ok(json!({"supported":true,"storeStatus":"unavailable","storeError":e,"sourceUid":source_uid,"targetUid":target_uid,"groups":[]})) };
     let mut groups = Vec::new();
+    let mut warnings = Vec::new();
     for group in store.groups.iter().filter(|g|g.variant==variant) {
         let (Some(source),Some(target))=(session_link::active_member_for(group,source_uid),session_link::active_member_for(group,&target_uid)) else {continue;};
         let source_meta=conversation_meta(&home,source_uid,&source.session_id)?;
         let target_meta=conversation_meta(&home,&target_uid,&target.session_id)?;
         let source_title=source_meta.display_title().to_string();
+        let mut newest_member = source;
+        let mut newest_meta = source_meta.clone();
+        for member in group.members.iter().filter(|member| member.state == MemberState::Active) {
+            let meta = if member.member_id == source.member_id {
+                source_meta.clone()
+            } else if member.member_id == target.member_id {
+                target_meta.clone()
+            } else if let Ok(meta) = conversation_meta(&home, &member.uid, &member.session_id) {
+                meta
+            } else {
+                continue;
+            };
+            if meta.last_message_at > newest_meta.last_message_at {
+                newest_member = member;
+                newest_meta = meta;
+            }
+        }
+        let source_is_newest = newest_member.member_id == source.member_id;
+        if !source_is_newest {
+            let source_name = account_meta_for_uid(&paths, source_uid).1.unwrap_or_else(|| "当前账号".into());
+            let newest_name = account_meta_for_uid(&paths, &newest_member.uid).1.unwrap_or_else(|| "其他关联账号".into());
+            warnings.push(format!(
+                "「{source_title}」的最近消息时间显示，当前来源「{source_name}」不是组内最新副本；「{newest_name}」更新更晚。切换只会以当前账号为来源，不会自动取用其他账号的内容。若要带上组内最新进度，请先在关联会话详情中从「{newest_name}」同步。"
+            ));
+        }
         let source_content=native_content(&home,source_uid,&source.session_id);
         let target_content=native_content(&home,&target_uid,&target.session_id);
         let baseline=session_link::load_pair_baseline(&paths,group,&source.member_id,&target.member_id);
         let decision=native_sync_decision(&source_content,&target_content,&baseline,&source_meta,&target_meta);
         let modes=decision.verdict.available_modes().into_iter().filter(|mode|*mode==SyncMode::FastForward).map(|m|m.as_str()).collect::<Vec<_>>();
-        let mut item=json!({"groupId":group.id,"title":source_title,"cwd":source_meta.workspace,"verdict":decision.verdict.as_str(),"extraA":decision.extra_a,"extraB":decision.extra_b,"common":decision.common,"defaultChecked":decision.default_checked,"availableModes":modes,"reason":decision.reason,"recordCount":{"source":match &source_content{ContentState::Ready(s)=>s.normalized.record_count,_=>0},"target":match &target_content{ContentState::Ready(s)=>s.normalized.record_count,_=>0},"baseline":baseline.ready().map(|b|b.record_count)},"source":preview_member(source,&source_content),"target":preview_member(target,&target_content)});
+        let mut item=json!({"groupId":group.id,"title":source_title,"cwd":source_meta.workspace,"verdict":decision.verdict.as_str(),"extraA":decision.extra_a,"extraB":decision.extra_b,"common":decision.common,"defaultChecked":decision.default_checked && source_is_newest,"availableModes":modes,"reason":decision.reason,"recordCount":{"source":match &source_content{ContentState::Ready(s)=>s.normalized.record_count,_=>0},"target":match &target_content{ContentState::Ready(s)=>s.normalized.record_count,_=>0},"baseline":baseline.ready().map(|b|b.record_count)},"source":preview_member(source,&source_content),"target":preview_member(target,&target_content)});
         if decision.verdict==SyncVerdict::FastForward {
             let binding=preview_binding(group,source,target,&source_content,&target_content,&baseline,decision.verdict,&source_meta,&target_meta);
             match session_link::save_preview_token(&paths,binding) { Ok(token)=>item["previewToken"]=json!(token), Err(e)=>{item["availableModes"]=json!([]);item["defaultChecked"]=json!(false);item["reason"]=json!(format!("同步凭据不可用：{e}"));} }
@@ -823,7 +849,7 @@ pub fn links_preview(source_uid: &str, target_acc: &Value, variant: WbVariant) -
     }
     let mut groups=groups;
     for group in &mut groups { if let Some(id)=group.get("groupId").and_then(Value::as_str).map(str::to_string) { group["groupId"]=json!(format!("native:{id}")); } }
-    Ok(json!({"supported":true,"storeStatus":"ready","sourceUid":source_uid,"targetUid":target_uid,"groups":groups}))
+    Ok(json!({"supported":true,"storeStatus":"ready","sourceUid":source_uid,"targetUid":target_uid,"groups":groups,"warnings":warnings}))
 }
 
 /// 校验旧预览凭据后，只允许把来源内容快进到目标；存在分歧时拒绝写入。
@@ -857,15 +883,15 @@ pub fn sync_selected(source_uid: &str, target_acc: &Value, selections: &[SyncSel
             if !decision.verdict.allows(selection.mode){return Err(format!("当前状态为 {}，不能安全快进",decision.verdict.as_str()));}
             let ContentState::Ready(source_snapshot)=source_content else{return Err("来源内容无法确认".into());};
             let ContentState::Ready(target_snapshot)=target_content else{return Err("目标内容无法确认".into());};
-            sync_one(&home,&paths,group,source,target,&source_snapshot,&target_snapshot,&source_meta,&target_meta)?;
-            Ok(json!({"groupId":selection.group_id,"status":"synced","verdict":decision.verdict.as_str(),"mode":selection.mode.as_str(),"sourceSessionId":source.session_id,"targetSessionId":target.session_id,"recordCount":{"source":source_snapshot.normalized.record_count,"targetBefore":target_snapshot.normalized.record_count,"target":source_snapshot.normalized.record_count}}))
+            let recovered_temporary_files=sync_one(&home,&paths,group,source,target,&source_snapshot,&target_snapshot,&source_meta,&target_meta)?;
+            Ok(json!({"groupId":selection.group_id,"status":"synced","verdict":decision.verdict.as_str(),"mode":selection.mode.as_str(),"sourceSessionId":source.session_id,"targetSessionId":target.session_id,"recordCount":{"source":source_snapshot.normalized.record_count,"targetBefore":target_snapshot.normalized.record_count,"target":source_snapshot.normalized.record_count},"recoveredTemporaryFiles":recovered_temporary_files}))
         })();
         match result{Ok(item)=>synced.push(item),Err(error)=>errors.push(json!({"groupId":selection.group_id,"error":error}))}
     }
     Ok(json!({"synced":synced,"skipped":skipped,"errors":errors}))
 }
 
-fn sync_one(home:&Path,paths:&SessionPaths,group:&LinkGroup,source:&LinkMember,target:&LinkMember,source_snapshot:&ContentSnapshot,target_snapshot:&ContentSnapshot,expected_source_meta:&ConversationMeta,expected_target_meta:&ConversationMeta)->Result<(),String>{
+fn sync_one(home:&Path,paths:&SessionPaths,group:&LinkGroup,source:&LinkMember,target:&LinkMember,source_snapshot:&ContentSnapshot,target_snapshot:&ContentSnapshot,expected_source_meta:&ConversationMeta,expected_target_meta:&ConversationMeta)->Result<bool,String>{
     let source_meta=conversation_meta(home,&source.uid,&source.session_id)?;
     let target_meta=conversation_meta(home,&target.uid,&target.session_id)?;
     if &source_meta!=expected_source_meta || &target_meta!=expected_target_meta{return Err("会话标题或目录在同步期间发生变化，请重新检查".into());}
@@ -889,7 +915,26 @@ fn sync_one(home:&Path,paths:&SessionPaths,group:&LinkGroup,source:&LinkMember,t
     let old_jsonl=project.join(format!(".{}.sync-old.jsonl",target.session_id));
     let stage_dir=project.join(format!(".{}.sync-stage",target.session_id));
     let old_dir=project.join(format!(".{}.sync-old",target.session_id));
-    if new_jsonl.exists()||old_jsonl.exists()||stage_dir.exists()||old_dir.exists(){return Err("检测到上次同步遗留的临时文件，请检查后重试".into());}
+    let mut recovered_temporary_files=false;
+    let stale_paths=[&new_jsonl,&old_jsonl,&stage_dir,&old_dir];
+    if stale_paths.iter().any(|path|path.exists()) {
+        // The current target and its database snapshot are already backed up above. Preserve
+        // interrupted transaction artifacts in that backup, then allow the verified fast-forward
+        // to proceed. Never discard potentially useful conversation or sidecar data.
+        let recovered=backup.join("recovered-sync-residue");
+        fs::create_dir_all(&recovered).map_err(|e|format!("创建同步残留恢复目录失败：{e}"))?;
+        for (index,path) in stale_paths.iter().enumerate() {
+            if !path.exists(){continue;}
+            let metadata=fs::symlink_metadata(path).map_err(|e|format!("检查同步残留失败：{e}"))?;
+            if metadata.file_type().is_symlink() || (!metadata.file_type().is_file() && !metadata.file_type().is_dir()) {
+                return Err("同步残留包含符号链接或特殊文件，已保留现场；请检查同步备份后再重试".into());
+            }
+            let name=path.file_name().and_then(|name|name.to_str()).unwrap_or("sync-residue");
+            let destination=recovered.join(format!("{index}-{name}"));
+            fs::rename(path,&destination).map_err(|e|format!("已创建同步备份，但无法安全归档旧临时文件 {}：{e}",destination.display()))?;
+            recovered_temporary_files=true;
+        }
+    }
     relocate_jsonl(&source_file,&new_jsonl,&source.session_id,&target.session_id,&source_sidecar,&target_sidecar)?;
     if source_sidecar.exists(){
         if target_sidecar.exists(){copy_tree(&target_sidecar,&stage_dir,&target.session_id,&target.session_id,&target_sidecar,&target_sidecar)?;}else{fs::create_dir_all(&stage_dir).map_err(|e|e.to_string())?;}
@@ -921,7 +966,7 @@ fn sync_one(home:&Path,paths:&SessionPaths,group:&LinkGroup,source:&LinkMember,t
     let _=fs::remove_file(&old_jsonl);
     if old_dir.exists(){let _=fs::remove_dir_all(&old_dir);}
     let _=target_snapshot;
-    Ok(())
+    Ok(recovered_temporary_files)
 }
 
 fn overlay_tree(src:&Path,dst:&Path,old_id:&str,new_id:&str,old_sidecar:&Path,new_sidecar:&Path)->Result<(),String>{

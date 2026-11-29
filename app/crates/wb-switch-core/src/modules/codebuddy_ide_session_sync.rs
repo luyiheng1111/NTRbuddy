@@ -64,6 +64,15 @@ fn links_preview_for(flavor: IdeFlavor, target_acc: &Value) -> Result<Value, Str
         link_variant(flavor),
     )?;
     let native_groups = native.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
+    let native_warnings = native.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
+    if !native_warnings.is_empty() {
+        let warnings = legacy.as_object_mut()
+            .ok_or_else(|| "关联会话预览格式异常".to_string())?
+            .entry("warnings")
+            .or_insert_with(|| json!([]));
+        let warnings = warnings.as_array_mut().ok_or_else(|| "关联会话提示格式异常".to_string())?;
+        warnings.extend(native_warnings);
+    }
     if !native_groups.is_empty() {
         let groups = legacy.get_mut("groups").and_then(Value::as_array_mut)
             .ok_or_else(|| "关联会话预览格式异常".to_string())?;

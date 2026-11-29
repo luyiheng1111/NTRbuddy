@@ -238,6 +238,8 @@ export interface SessionLinksPreview {
   /** 跨档预览时带两侧档位；同档预览不出现这两个字段。 */
   sourceVariant?: WbVariant;
   targetVariant?: WbVariant;
+  /** 切换来源不是关联组最近有消息的副本时的安全提示。 */
+  warnings?: string[];
   groups: SessionLinkPreviewGroup[];
 }
 
@@ -257,6 +259,8 @@ export interface SessionSyncResultItem {
   sourceSessionId: string;
   targetSessionId: string;
   recordCount: { source: number; targetBefore: number; target: number };
+  /** 旧同步事务残留已归档到本次 CodeBuddy 同步备份。 */
+  recoveredTemporaryFiles?: boolean;
   updatedAt: number;
   /** 待清理位置（已清理为 null）；旧操作可能仍返回目录路径。 */
   backup: string | null;

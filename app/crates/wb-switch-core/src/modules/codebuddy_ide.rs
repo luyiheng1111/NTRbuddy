@@ -70,15 +70,33 @@ fn save_state(state: &Value) -> Result<(), String> {
 
 fn set_active_account_id(account_id: &str) -> Result<(), String> {
     let mut state = load_state();
+    let changed = state.get("activeAccountId").and_then(Value::as_str) != Some(account_id);
+    let now = now_ms();
+    if changed {
+        archive_active_account_period(&mut state, now);
+    }
     if let Some(obj) = state.as_object_mut() {
-        let changed = obj.get("activeAccountId").and_then(Value::as_str) != Some(account_id);
         obj.insert("activeAccountId".to_string(), json!(account_id));
-        obj.insert("updatedAt".to_string(), json!(now_ms()));
+        obj.insert("updatedAt".to_string(), json!(now));
         if changed {
-            obj.insert("switchedAt".to_string(), json!(now_ms()));
+            obj.insert("switchedAt".to_string(), json!(now));
         }
     }
     save_state(&state)
+}
+
+/// 保留刚结束的账号生效区间，限额日志重扫时可按事件时刻归属，不受后续切号影响。
+fn archive_active_account_period(state: &mut Value, ended_at: i64) {
+    let Some(obj) = state.as_object_mut() else { return; };
+    let Some(account_id) = obj.get("activeAccountId").and_then(Value::as_str).map(str::to_string) else { return; };
+    let Some(started_at) = obj.get("switchedAt").or_else(|| obj.get("updatedAt")).and_then(Value::as_i64) else { return; };
+    if ended_at <= started_at { return; }
+    let history = obj.entry("accountHistory").or_insert_with(|| json!([]));
+    let Some(history) = history.as_array_mut() else { return; };
+    history.push(json!({"accountId": account_id, "from": started_at, "to": ended_at}));
+    if history.len() > 512 {
+        history.drain(0..history.len() - 512);
+    }
 }
 
 fn active_account_id_from_state() -> Option<String> {

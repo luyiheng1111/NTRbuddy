@@ -79,6 +79,9 @@ struct StoredEntry {
 #[serde(rename_all = "camelCase", default)]
 struct State {
     offset: u64,
+    /// One-time repair for CLI events previously attributed to the active account instead of
+    /// their linked native conversation owner.
+    attribution_version: u32,
     /// 最近一次入账的 hook 限额事件时刻（诊断用）。
     last_event_at: Option<i64>,
     events: Vec<StoredEntry>,
@@ -243,6 +246,8 @@ struct IngestContext<'a> {
     ///
     /// 路径由 `codebuddy_cli::sessions_dir()` 给出（唯一拼接点），这里只做注入以便单测。
     cli_sessions_dir: PathBuf,
+    /// Unambiguous native IDE session → owning account mapping.
+    native_session_accounts: std::collections::HashMap<String, String>,
     /// 两档位的客户端登录态文件。
     auth_file_paths: Vec<(WbVariant, PathBuf)>,
     /// 兜底：会话 id → 账号 id（默认实现查 `sessions` 表）。
@@ -267,6 +272,7 @@ impl IngestContext<'_> {
                 .join(limits::CLI_ROTATE_DIR)
                 .join(limits::CLI_STATE_FILE),
             cli_sessions_dir: codebuddy_cli::sessions_dir(),
+            native_session_accounts: limits::account_id_by_native_session(),
             auth_file_paths: WbVariant::ALL
                 .into_iter()
                 .map(|variant| (variant, crate::modules::auth_file::auth_file_path(variant)))
@@ -414,6 +420,16 @@ fn attribute_cli(event: &QuotaEvent, ctx: &IngestContext, now: i64) -> Option<St
         );
         return None;
     }
+    // Linked CodeBuddy IDE conversations have a stronger ownership signal than the CLI's
+    // currently selected account. This matters when a conversation is opened from another
+    // account while the CLI global account remains unchanged.
+    if let Some(session_id) = event.session_id.as_deref() {
+        if let Some(account_id) = ctx.native_session_accounts.get(session_id) {
+            if account_exists(&ctx.accounts, account_id) {
+                return Some(account_id.clone());
+            }
+        }
+    }
     // 快照查询上界 = 请求时刻：只认「该请求发出时已在运行的进程」，不会被后来接管会话的
     // 新进程顶替。配合下面的 `snap_at ≥ mtime` 判据，自动蕴含「请求发出于最后一次切换之后」。
     let snap_at = session_snapshot_time(
@@ -537,6 +553,52 @@ fn ingest_lines(ctx: &IngestContext, state: &mut State, lines: &[String], now: i
     added
 }
 
+/// Repair entries produced by older builds that assigned IDE-linked CLI events to the global
+/// active account. Match only by exact session owner, model, reset timestamp, and nearby event
+/// time; this changes account attribution without replaying the hook file or incrementing hits.
+fn repair_linked_session_attribution(ctx: &IngestContext, state: &mut State) -> bool {
+    if state.attribution_version >= 1 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&ctx.events) else {
+        return false;
+    };
+    let (lines, _) = complete_lines(&bytes);
+    for line in lines {
+        let Some(event) = parse_quota_line(&line) else {
+            continue;
+        };
+        if source_of(&event.transcript_path, &ctx.source_roots) != Some(HookSource::Cli) {
+            continue;
+        }
+        let (Some(session_id), Some(request_at)) = (event.session_id.as_deref(), event.request_at)
+        else {
+            continue;
+        };
+        let Some(owner) = ctx.native_session_accounts.get(session_id) else {
+            continue;
+        };
+        if !account_exists(&ctx.accounts, owner) {
+            continue;
+        }
+        let nearest = state
+            .events
+            .iter_mut()
+            .filter(|entry| {
+                entry.account_id != *owner
+                    && entry.model == event.model
+                    && entry.reset_at == event.reset_at
+                    && (entry.first_seen_at - request_at).abs() <= 120_000
+            })
+            .min_by_key(|entry| (entry.first_seen_at - request_at).abs());
+        if let Some(entry) = nearest {
+            entry.account_id = owner.clone();
+        }
+    }
+    state.attribution_version = 1;
+    true
+}
+
 /// 同一次事件（同账号 + 同模型 + 同恢复时刻）只保留一条，命中行数累加。
 fn merge_entry(events: &mut Vec<StoredEntry>, entry: StoredEntry) {
     if let Some(existing) = events.iter_mut().find(|existing| {
@@ -571,6 +633,7 @@ fn live_entries(state: &mut State, now: i64) -> Vec<Resolved> {
 ///
 /// 偏移与条目一并持久化：进程重启后不重复入账，也不重放已消费的事件。
 fn consume_with(ctx: &IngestContext, state: &mut State, now: i64) -> Option<bool> {
+    let repaired = repair_linked_session_attribution(ctx, state);
     let bytes = std::fs::read(&ctx.events).ok()?;
     // 文件被外部截断/替换（编辑器保存、用户手删）时从头再来一次：重复条目会被 merge 吞掉。
     let truncated = (bytes.len() as u64) < state.offset;
@@ -579,6 +642,10 @@ fn consume_with(ctx: &IngestContext, state: &mut State, now: i64) -> Option<bool
         let _ = save_state(&ctx.state_path, state);
     }
     if (bytes.len() as u64) == state.offset {
+        if repaired {
+            let _ = save_state(&ctx.state_path, state);
+            return Some(true);
+        }
         return None;
     }
     let (lines, consumed) = complete_lines(&bytes[state.offset as usize..]);
@@ -590,7 +657,7 @@ fn consume_with(ctx: &IngestContext, state: &mut State, now: i64) -> Option<bool
     let rotated = compact_if_needed(ctx, state, now);
     state.events.retain(|entry| entry.reset_at > now);
     let _ = save_state(&ctx.state_path, state);
-    Some(changed || rotated)
+    Some(changed || rotated || repaired)
 }
 
 /// 消费到轮转阈值时轮转事件文件：改名后再读旧 inode 的尾部增量，最后删除。
@@ -635,8 +702,9 @@ pub(crate) fn consume_pending() -> bool {
     let state_file = state_path();
     let mut guard = STATE.lock().unwrap();
     let state = guard.get_or_insert_with(|| load_state(&state_file));
-    // 快速路径：一次 stat，没有新字节就直接返回（watcher 每秒走这里）。
-    if !has_pending_bytes(&events, state.offset) {
+    // 快速路径：一次 stat，没有新字节且旧归属修复已完成时直接返回（watcher 每秒走这里）。
+    // attribution_version=0 的旧状态仍需进入 consume_with，借用保留的 hook 会话 ID 修正归属。
+    if !has_pending_bytes(&events, state.offset) && state.attribution_version >= 1 {
         return false;
     }
     consume_with(&IngestContext::real(), state, now_ms()).unwrap_or(false)
@@ -857,6 +925,7 @@ mod tests {
                 source_roots,
                 cli_state_path: self.cli_state(),
                 cli_sessions_dir: self.cli_sessions_dir(),
+                native_session_accounts: std::collections::HashMap::new(),
                 auth_file_paths: vec![
                     (WbVariant::Cn, self.auth_file()),
                     (WbVariant::Ai, self.root.join("workbuddy-desktop-ai.info")),

@@ -1116,6 +1116,13 @@ struct ActiveAccount {
     account_id: Option<String>,
     updated_at: Option<i64>,
     switched_at: Option<i64>,
+    history: Vec<AccountWindow>,
+}
+
+struct AccountWindow {
+    account_id: String,
+    from: i64,
+    to: i64,
 }
 
 impl ActiveAccount {
@@ -1134,6 +1141,19 @@ impl ActiveAccount {
                 .map(str::to_string),
             updated_at: state.get("updatedAt").and_then(Value::as_i64),
             switched_at: state.get("switchedAt").and_then(Value::as_i64),
+            history: state
+                .get("accountHistory")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    Some(AccountWindow {
+                        account_id: entry.get("accountId")?.as_str()?.to_string(),
+                        from: entry.get("from")?.as_i64()?,
+                        to: entry.get("to")?.as_i64()?,
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -1143,6 +1163,11 @@ impl ActiveAccount {
     /// 文件（`codebuddy_ide.rs` / `codebuddy_cn_ide.rs`），使 `updatedAt` 晚于事件却并非账号
     /// 切换。缺 `updatedAt` 时无从证实「当时生效的是谁」，同样不用。
     fn account_for(&self, first_seen_at: i64) -> Option<&str> {
+        if let Some(window) = self.history.iter().find(|window| {
+            window.from <= first_seen_at && first_seen_at < window.to
+        }) {
+            return Some(&window.account_id);
+        }
         let account_id = self.account_id.as_deref()?;
         // 新版状态用 switchedAt 记录真实账号切换，检测账号只会刷新 updatedAt。
         // 旧版状态没有 switchedAt，保留 updatedAt 的严格时序校验。
@@ -1166,7 +1191,7 @@ fn account_id_by_uid() -> HashMap<String, String> {
 ///
 /// 限速事件本身常常不带 uid，但复制/关联会话时保存了会话原属账号；这比「当前活动账号」
 /// 更能准确还原历史事件归属。
-fn account_id_by_native_session() -> HashMap<String, String> {
+pub(crate) fn account_id_by_native_session() -> HashMap<String, String> {
     let path = store_dir().join("codebuddy_native_session_links.json");
     let state = std::fs::read_to_string(path)
         .ok()
