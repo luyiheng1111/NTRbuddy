@@ -1,10 +1,10 @@
-# workbuddy-switch
+# NTRbuddy（npm / webui 兼容版）
 
 WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号切换工具，浏览器中操作（webui），四者均支持国内版 / 国际版，并提供积分到期与 Token 用量监控。同时提供桌面 App（Tauri）版本。
 
 多账号共享登录态，一键切换 WorkBuddy 登录账号。**会话复制**：把当前账号的会话以新 id 复制给目标账号，源账号数据不受影响，云端归属目标账号。
 
-**在线演示**：[打开 GitHub Pages 演示](https://changexbc.github.io/workbuddy-switch/)（只读演示；账号、积分与请求记录均为虚构数据，所有业务操作均已禁用）
+源码仓库：[luyiheng1111/NTRbuddy](https://github.com/luyiheng1111/NTRbuddy)。
 
 ## 快速开始
 
@@ -20,12 +20,12 @@ webui 界面与桌面 App 一致，功能覆盖下方全部模块。
 
 ### 桌面 App
 
-从 [GitHub Releases](https://github.com/changexbc/workbuddy-switch/releases/latest) 下载 macOS / Windows / Linux 安装包（Tauri，推荐日常使用）。
+从 [NTRbuddy GitHub Releases](https://github.com/luyiheng1111/NTRbuddy/releases/latest) 下载 macOS / Windows 安装包（Tauri，推荐日常使用）。
 
 > **macOS 提示「已损坏，无法打开」？** 未签名应用会触发隔离机制，在终端执行一次即可：
 >
 > ```bash
-> xattr -rd com.apple.quarantine "/Applications/workbuddy-switch.app"
+> xattr -rd com.apple.quarantine "/Applications/NTRbuddy.app"
 > ```
 
 应用能启动但切换账号时提示无权限，请参阅下方 [macOS 权限说明](#macos-权限说明)。

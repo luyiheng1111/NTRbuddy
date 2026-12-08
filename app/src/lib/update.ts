@@ -1,5 +1,5 @@
-export const GITHUB_OWNER = "lyh";
-export const GITHUB_REPO = "codebuddy-ntr";
+export const GITHUB_OWNER = "luyiheng1111";
+export const GITHUB_REPO = "NTRbuddy";
 export const GITHUB_REPOSITORY_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
 export const GITHUB_RELEASE_URL = `${GITHUB_REPOSITORY_URL}/releases/latest`;
 

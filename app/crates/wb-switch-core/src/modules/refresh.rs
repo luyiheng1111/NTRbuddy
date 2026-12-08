@@ -6,11 +6,99 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::modules::account::{build_auth_headers, upsert_account};
-use crate::modules::config::{http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard};
+use crate::modules::config::{
+    http_request_raw, load_checkin_config, norm_ts, now_ms, store_dir, RunFlagGuard,
+};
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+static ACCOUNT_REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> =
+    OnceLock::new();
+
+async fn account_refresh_guard(key: &str) -> OwnedMutexGuard<()> {
+    let locks = ACCOUNT_REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let lock = {
+        let mut locks = locks.lock().await;
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
+/// 按账号身份创建稳定的跨进程锁文件名，避免把账号标识直接拼入路径。
+fn refresh_lock_path(identity: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(identity.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    store_dir().join("locks").join(format!("auth-refresh-{digest}.lock"))
+}
+
+async fn acquire_refresh_file_lock(identity: &str) -> Option<crate::modules::session_link::FileLock> {
+    for _ in 0..120 {
+        match crate::modules::session_link::try_lock_file(&refresh_lock_path(identity)) {
+            Ok(lock) => return Some(lock),
+            Err(crate::modules::session_link::LockError::Busy) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(crate::modules::session_link::LockError::Unavailable(_)) => return None,
+        }
+    }
+    None
+}
+
+fn explicitly_invalid_refresh(status: u16, headers: &HashMap<String, String>, body: &Value) -> bool {
+    if body.get("code").and_then(Value::as_i64) == Some(12153) {
+        return true;
+    }
+    let response_text = body.to_string().to_ascii_lowercase();
+    let explicit_body = [
+        "invalid_grant",
+        "invalid refresh token",
+        "session has been revoked",
+        "session doesn't have required client",
+    ]
+    .iter()
+    .any(|marker| response_text.contains(marker));
+    let auth_header = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("www-authenticate"))
+        .map(|(_, value)| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let explicit_header = status == 401
+        && auth_header.contains("bearer")
+        && (auth_header.contains("invalid_token") || auth_header.contains("expired_token"));
+    explicit_body || explicit_header
+}
+
+fn account_identity(account: &Value) -> Option<String> {
+    account
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("id:{value}"))
+        .or_else(|| {
+            account
+                .get("uid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("uid:{value}"))
+        })
+}
+
+fn latest_account(identity: &str) -> Option<Value> {
+    let (field, value) = identity.split_once(':')?;
+    crate::modules::account::load_accounts()
+        .into_iter()
+        .find(|account| account.get(field).and_then(Value::as_str) == Some(value))
+}
 
 /// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
 fn refresh_url(account: &Value) -> String {
@@ -39,6 +127,27 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
 ///
 /// 刷新失败（refresh token 失效等）时给账号标记 needs_relogin，避免无限重试。
 pub async fn refresh_account_token(mut account: Value) -> Value {
+    let Some(identity) = account_identity(&account) else {
+        return account;
+    };
+    let _account_guard = account_refresh_guard(&identity).await;
+    let Some(_file_guard) = acquire_refresh_file_lock(&identity).await else {
+        // 锁不可用时不冒险用旧凭据刷新或写回，留待下一次自动重试。
+        return latest_account(&identity).unwrap_or(account);
+    };
+    // 等待锁期间别的窗口/进程可能已经完成刷新或重新登录，必须采用账号库中的新凭据。
+    let Some(latest) = latest_account(&identity) else {
+        return account;
+    };
+    let input_access = account.get("access_token").and_then(Value::as_str);
+    let input_refresh = account.get("refresh_token").and_then(Value::as_str);
+    let latest_access = latest.get("access_token").and_then(Value::as_str);
+    let latest_refresh = latest.get("refresh_token").and_then(Value::as_str);
+    if input_access != latest_access || input_refresh != latest_refresh {
+        // 等锁期间其它调用已完成刷新/重新登录；直接使用新凭据，不能再轮换一次。
+        return latest;
+    }
+    account = latest;
     let previous_access_token = account
         .get("access_token")
         .and_then(|value| value.as_str())
@@ -58,18 +167,28 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
     let headers = refresh_headers(&account, &rt);
     // 刷新必须走账号自身档位的域名：把国际版 token 打到国内网关等于登录失效。
     let url = refresh_url(&account);
-    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
+    let (status, response_headers, body) =
+        http_request_raw(&url, "POST", Some(json!({})), Some(&headers), None, true).await;
+    let resp = if status == 0 {
+        json!({"code": -1, "message": body})
+    } else {
+        serde_json::from_str::<Value>(&body).unwrap_or_else(|_| {
+            json!({"code": status, "message": body})
+        })
+    };
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!(format!(
-            "刷新失败(code={code}): {}",
-            resp.get("message")
-                .or_else(|| resp.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知错误")
-        ));
-        let _ = upsert_account(&account);
+        if explicitly_invalid_refresh(status, &response_headers, &resp) {
+            account["needs_relogin"] = json!(true);
+            account["needs_relogin_reason"] = json!(format!(
+                "刷新凭据已失效(code={code}): {}",
+                resp.get("message")
+                    .or_else(|| resp.get("msg"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("服务端拒绝刷新")
+            ));
+            let _ = upsert_account(&account);
+        }
         return account;
     }
 
@@ -80,9 +199,7 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         .or_else(|| data.get("access_token").and_then(|v| v.as_str()))
         .map(|s| s.to_string());
     let Some(new_at) = new_at else {
-        account["needs_relogin"] = json!(true);
-        account["needs_relogin_reason"] = json!("刷新响应缺少 accessToken");
-        let _ = upsert_account(&account);
+        // 格式异常/代理返回非预期内容不等同于 token 被吊销。
         return account;
     };
 

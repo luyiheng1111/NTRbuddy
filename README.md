@@ -1,4 +1,6 @@
-# codebuddy-ntr
+# NTRbuddy
+
+在 GitHub Releases 下载 Windows 和 macOS 安装包。[NTRbuddy Releases](https://github.com/luyiheng1111/NTRbuddy/releases/latest)
 
 把 **CodeBuddy 官方模型**接进 Claude Code / 其它支持 Anthropic、OpenAI 协议客户端的网关工具。
 基于 **workbuddy-switch** 的架构做二次开发，目标形态是桌面 App，不需要再单独跑一个后台脚本。
@@ -230,7 +232,7 @@ node tests/gate-matrix.mjs http://127.0.0.1:8328
 ## 8. 目录约定
 
 ```
-codebuddy-ntr/
+NTRbuddy/
 ├── app/                 # Rust/Tauri 应用
 ├── codebuddy-gateway/   # Node 参考网关
 ├── tools/               # 网关适配与 MCP 工具
@@ -269,13 +271,13 @@ app/
 
 | 产物 | 路径 |
 |---|---|
-| macOS App | `app/target/release/bundle/macos/CodeBuddyNTR.app` |
-| DMG 安装包 | `app/target/release/bundle/dmg/CodeBuddyNTR_0.1.0_aarch64.dmg` |
+| macOS App | `app/target/release/bundle/macos/NTRbuddy.app` |
+| DMG 安装包 | `app/target/release/bundle/dmg/NTRbuddy_<版本>_aarch64.dmg` |
 | 可复测脚本 | `app/tests/gate-matrix.mjs` |
 
 ### 9.2 关键实现说明
 
-1. **包名与标识**：`productName=codebuddy-ntr`、`identifier=com.lyh.codebuddy-ntr`、
+1. **包名与标识**：`productName=NTRbuddy`、`identifier=com.lyh.codebuddy-ntr`、
    lib `codebuddy_ntr_lib`、窗口标题与 `index.html` 品牌文案同步。
 2. **剥离 agent-companion**：原项目 `vendor/agent-companion`（291 文件）与网关无关，
    整套移除——`Cargo.toml` 依赖、`companion.rs`、托盘菜单项、3 个 Tauri command、
@@ -328,7 +330,7 @@ app/
 **Claude Code 端到端**（2.1.331，`ANTHROPIC_BASE_URL=http://127.0.0.1:8328`）：
 
 - `--print "只回复四个字：全部通过"` → 返回「全部通过」✅
-- `--allowedTools Read --print` 读 `README.md` → 返回 `# codebuddy-ntr`（与真实首行一致）✅
+- `--allowedTools Read --print` 读 `README.md` → 返回 `# NTRbuddy`（与真实首行一致）✅
 
 **其他**：`cargo test --workspace` 838 通过（含 8 个新增网关单测）；
 `npm test` 68 通过；`tsc --noEmit` 无错误。
