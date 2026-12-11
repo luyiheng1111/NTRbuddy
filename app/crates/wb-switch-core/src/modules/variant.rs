@@ -218,12 +218,33 @@ impl WbVariant {
     }
 
     fn auth_file_path_at(self, home: &Path, os: HostOs) -> PathBuf {
-        let dir = match os {
+        let legacy_dir = match os {
             HostOs::Macos => "Library/Application Support/CodeBuddyExtension/Data/Public/auth",
             HostOs::Windows => "AppData/Local/CodeBuddyExtension/Data/Public/auth",
             HostOs::Linux => ".local/share/CodeBuddyExtension/Data/Public/auth",
         };
-        home.join(dir).join(self.auth_file_name())
+        let legacy_path = home.join(legacy_dir).join(self.auth_file_name());
+
+        // WorkBuddy 5.13 moved its daemon auth files to `<config-dir>/auth`.
+        // On macOS/Linux the default shared config directory is `~/.workbuddy`;
+        // Windows uses the same directory under the user profile. Respect the
+        // explicit override used by WorkBuddy's daemon when one is configured.
+        let new_root = std::env::var_os("WORKBUDDY_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(self.data_root_name()));
+        let new_path = new_root.join("auth").join(self.auth_file_name());
+        let migrated_marker = PathBuf::from(format!("{}.migrated", new_path.display()));
+        let logged_out_marker = PathBuf::from(format!("{}.logged-out", new_path.display()));
+
+        // Once WorkBuddy has migrated (or created the v5 auth target), both
+        // reads and writes must use that target. Before migration, retain the
+        // legacy behavior so older WorkBuddy releases continue to work.
+        if new_path.exists() || migrated_marker.exists() || logged_out_marker.exists() {
+            new_path
+        } else {
+            legacy_path
+        }
     }
 
     /// 登录态文件名。
@@ -246,6 +267,13 @@ impl WbVariant {
             Self::Cn => CN_DATA_ROOT,
             Self::Ai => AI_DATA_ROOT,
         })
+    }
+
+    fn data_root_name(self) -> &'static str {
+        match self {
+            Self::Cn => CN_DATA_ROOT,
+            Self::Ai => AI_DATA_ROOT,
+        }
     }
 
     /// exe 路径缓存的分键（与档位名同形，独立方法便于将来单独演进盘上格式）。
@@ -430,9 +458,9 @@ mod tests {
         }
     }
 
-    /// 回归：国内版路径与本模块改造前逐字一致。
+    /// 新版 WorkBuddy 完成迁移后必须选中新路径；未迁移时继续读旧路径。
     #[test]
-    fn current_platform_auth_path_keeps_cn_default() {
+    fn current_platform_auth_path_follows_workbuddy_migration_state() {
         #[cfg(target_os = "macos")]
         let legacy = home_dir()
             .join("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
@@ -443,7 +471,12 @@ mod tests {
         let legacy = home_dir()
             .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
 
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
+        let resolved = WbVariant::Cn.auth_file_path();
+        let new_path = home_dir().join(".workbuddy/auth/workbuddy-desktop.info");
+        let has_new_state = new_path.exists()
+            || PathBuf::from(format!("{}.migrated", new_path.display())).exists()
+            || PathBuf::from(format!("{}.logged-out", new_path.display())).exists();
+        assert_eq!(resolved, if has_new_state { new_path } else { legacy });
         assert_ne!(
             WbVariant::Cn.auth_file_path(),
             WbVariant::Ai.auth_file_path()

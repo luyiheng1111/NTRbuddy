@@ -168,7 +168,9 @@ impl SessionPaths {
             LinkNamespace::WorkBuddy => self.store_root.join("session_links.json"),
             LinkNamespace::VscodeExt => self.store_root.join("vscode_session_links.json"),
             LinkNamespace::CodeBuddyIde => self.store_root.join("codebuddy_ide_session_links.json"),
-            LinkNamespace::CodeBuddyNative => self.store_root.join("codebuddy_native_session_links.json"),
+            LinkNamespace::CodeBuddyNative => {
+                self.store_root.join("codebuddy_native_session_links.json")
+            }
         }
     }
 
@@ -178,7 +180,9 @@ impl SessionPaths {
             LinkNamespace::WorkBuddy => self.store_root.join("session-links"),
             LinkNamespace::VscodeExt => self.store_root.join("vscode-session-links"),
             LinkNamespace::CodeBuddyIde => self.store_root.join("codebuddy-ide-session-links"),
-            LinkNamespace::CodeBuddyNative => self.store_root.join("codebuddy-native-session-links"),
+            LinkNamespace::CodeBuddyNative => {
+                self.store_root.join("codebuddy-native-session-links")
+            }
         }
     }
 
@@ -621,7 +625,7 @@ fn insert_session_copy(
         return Ok(DbCopyOutcome::SourceRowMissing);
     };
 
-    let Some(conn) = open_db(&dst_db, false) else {
+    let Some(mut conn) = open_db(&dst_db, false) else {
         return Err("会话数据无法打开".to_string());
     };
     if !table_exists(&conn, "sessions") {
@@ -630,6 +634,36 @@ fn insert_session_copy(
     // 写事务的提交必须可靠持久：在本次实际写连接上确认 synchronous ≥ FULL。
     session_backup::ensure_full_synchronous(&conn)?;
     let target_cols = session_table_columns(&conn)?;
+
+    // WorkBuddy 5.13 scopes project spaces to an account. A copied session's
+    // `space_id` therefore cannot be carried over verbatim: resolve the source
+    // project's path/name to the target account's own space id. If the target
+    // has no matching space, clear the stale foreign id so the client can show
+    // the session outside a project instead of silently attaching it to the
+    // wrong account's space.
+    let source_space_id = source_row
+        .iter()
+        .find(|(name, _)| name == "space_id")
+        .and_then(|(_, value)| match value {
+            rusqlite::types::Value::Text(value) if !value.is_empty() => Some(value.as_str()),
+            _ => None,
+        });
+    let mapped_space_id = if target_cols.iter().any(|col| col == "space_id") {
+        let cwd = source_row
+            .iter()
+            .find(|(name, _)| name == "cwd")
+            .and_then(|(_, value)| match value {
+                rusqlite::types::Value::Text(value) => Some(value.as_str()),
+                _ => None,
+            });
+        let Some(source_conn) = open_db(&src_db, true) else {
+            return Err("无法读取来源项目空间，未复制会话".to_string());
+        };
+        let source_space = source_space_metadata(&source_conn, source_space_id, source_uid, cwd)?;
+        ensure_target_space(&mut conn, &source_space, target_uid)?
+    } else {
+        None
+    };
 
     let mut cols: Vec<String> = Vec::with_capacity(target_cols.len());
     let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(target_cols.len());
@@ -648,6 +682,10 @@ fn insert_session_copy(
         let value = match col.as_str() {
             "id" => rusqlite::types::Value::Text(new_cid.to_string()),
             "user_id" => rusqlite::types::Value::Text(target_uid.to_string()),
+            "space_id" => mapped_space_id
+                .clone()
+                .map(rusqlite::types::Value::Text)
+                .unwrap_or(rusqlite::types::Value::Null),
             "created_at" | "updated_at" => rusqlite::types::Value::Integer(now_ms()),
             "deleted_at" => rusqlite::types::Value::Null,
             _ => value,
@@ -664,6 +702,355 @@ fn insert_session_copy(
     conn.execute(&sql, rusqlite::params_from_iter(params))
         .map_err(|e| format!("会话记录保存失败：{e}"))?;
     Ok(DbCopyOutcome::Inserted)
+}
+
+#[derive(Debug)]
+struct SessionSpace {
+    name: String,
+    primary_path: Option<String>,
+    create_path: Option<String>,
+    device_id: Option<String>,
+    folders: Vec<String>,
+}
+
+/// 读取来源会话的空间信息。space_id 必须属于来源账号；已损坏或跨账号的旧 ID
+/// 不采信，改用会话 cwd 推断路径与项目名。
+fn source_space_metadata(
+    source: &Connection,
+    source_space_id: Option<&str>,
+    source_uid: &str,
+    cwd: Option<&str>,
+) -> Result<SessionSpace, String> {
+    let mut metadata = None;
+    if table_exists(source, "spaces")
+        && column_exists(source, "spaces", "id")
+        && column_exists(source, "spaces", "user_id")
+    {
+        let name_expr = if column_exists(source, "spaces", "name") {
+            "name"
+        } else {
+            "NULL"
+        };
+        let primary_expr = if column_exists(source, "spaces", "primary_folder_path") {
+            "primary_folder_path"
+        } else {
+            "NULL"
+        };
+        let create_expr = if column_exists(source, "spaces", "create_folder_path") {
+            "create_folder_path"
+        } else {
+            "NULL"
+        };
+        if let Some(space_id) = source_space_id {
+            metadata = source
+                .query_row(
+                    &format!(
+                        "SELECT {}, {}, {} FROM spaces WHERE id = ?1 AND user_id = ?2",
+                        name_expr, primary_expr, create_expr
+                    ),
+                    rusqlite::params![space_id, source_uid],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|error| format!("读取来源项目空间失败：{error}"))?;
+        }
+    }
+
+    let (name, mut primary_path, create_path) = metadata.unwrap_or((None, None, None));
+    if primary_path
+        .as_deref()
+        .is_none_or(|path| path.trim().is_empty())
+    {
+        primary_path = cwd
+            .map(str::to_string)
+            .filter(|path| !path.trim().is_empty());
+    }
+    let name = name
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            primary_path
+                .as_deref()
+                .and_then(|path| Path::new(path).file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .ok_or_else(|| "无法从会话路径识别项目名，未复制会话".to_string())?;
+
+    let device_id = if column_exists(source, "spaces", "device_id") {
+        source_space_id
+            .and_then(|space_id| {
+                source
+                    .query_row(
+                        "SELECT device_id FROM spaces WHERE id = ?1 AND user_id = ?2",
+                        rusqlite::params![space_id, source_uid],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten()
+            })
+            .or_else(|| {
+                source
+                    .query_row(
+                        "SELECT device_id FROM spaces WHERE device_id IS NOT NULL AND device_id != '' LIMIT 1",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            })
+    } else {
+        None
+    };
+
+    let mut folders = Vec::new();
+    if let Some(space_id) = source_space_id.filter(|_| table_exists(source, "space_folders")) {
+        let type_filter = if column_exists(source, "space_folders", "type") {
+            " AND type = 'local'"
+        } else {
+            ""
+        };
+        let mut statement = source
+            .prepare(&format!(
+                "SELECT path FROM space_folders WHERE space_id = ?1{type_filter} ORDER BY sort_order"
+            ))
+            .map_err(|error| format!("读取来源项目文件夹失败：{error}"))?;
+        folders = statement
+            .query_map([space_id], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("查询来源项目文件夹失败：{error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("读取来源项目文件夹失败：{error}"))?;
+    }
+    if let Some(path) = primary_path.as_ref().filter(|path| !path.trim().is_empty()) {
+        if !folders.iter().any(|folder| folder == path) {
+            folders.insert(0, path.clone());
+        }
+    }
+
+    Ok(SessionSpace {
+        name,
+        primary_path,
+        create_path,
+        device_id,
+        folders,
+    })
+}
+
+/// 为目标账号复用或创建本账号的本地空间，并绑定来源项目的本地文件夹。
+/// WorkBuddy 的 spaces 是 user_id 隔离的，因此仅复制 sessions.space_id 不够。
+fn ensure_target_space(
+    target: &mut Connection,
+    source_space: &SessionSpace,
+    target_uid: &str,
+) -> Result<Option<String>, String> {
+    if !table_exists(target, "spaces")
+        || !column_exists(target, "spaces", "id")
+        || !column_exists(target, "spaces", "user_id")
+    {
+        return Ok(None);
+    }
+
+    let mut statement = target
+        .prepare("SELECT id, name, primary_folder_path FROM spaces WHERE user_id = ?1 AND status = 'active' AND deleted_at = -1")
+        .map_err(|error| format!("读取目标项目空间失败：{error}"))?;
+    let candidates = statement
+        .query_map([target_uid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|error| format!("查询目标项目空间失败：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("读取目标项目空间失败：{error}"))?;
+    drop(statement);
+
+    for (id, name, primary_path) in &candidates {
+        let mut target_folders = vec![];
+        if table_exists(target, "space_folders") {
+            let mut folders = target
+                .prepare("SELECT path FROM space_folders WHERE space_id = ?1 AND type = 'local'")
+                .map_err(|error| format!("读取目标项目文件夹失败：{error}"))?;
+            target_folders = folders
+                .query_map([id], |row| row.get::<_, String>(0))
+                .map_err(|error| format!("查询目标项目文件夹失败：{error}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("读取目标项目文件夹失败：{error}"))?;
+        }
+        if source_space.folders.iter().any(|source_path| {
+            primary_path.as_deref() == Some(source_path.as_str())
+                || target_folders.iter().any(|path| path == source_path)
+        }) {
+            return Ok(Some(id.clone()));
+        }
+        if name == &source_space.name {
+            return Err(format!(
+                "目标账号已有同名项目「{}」，但文件夹路径不同；为避免误合并，已停止复制",
+                source_space.name
+            ));
+        }
+    }
+
+    if source_space.folders.is_empty() {
+        return Ok(None);
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    let spaces_root = source_space
+        .create_path
+        .as_deref()
+        .and_then(|path| Path::new(path).parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::modules::config::home_dir().join("WorkBuddy/spaces"));
+    let stamp = chrono::Local::now().format("%Y_%m_%d_%H-%M-%S");
+    let create_path = spaces_root.join(format!("{stamp}-{}", &id[..8]));
+    // WorkBuddy 自己创建项目时也把这个占位目录视为 best-effort。
+    let _ = std::fs::create_dir_all(&create_path);
+    let device_id = source_space.device_id.clone().unwrap_or_default();
+    let primary_path = source_space
+        .primary_path
+        .as_deref()
+        .filter(|path| source_space.folders.iter().any(|folder| folder == *path))
+        .unwrap_or(&source_space.folders[0]);
+
+    let tx = target
+        .transaction()
+        .map_err(|error| format!("创建目标项目空间事务失败：{error}"))?;
+    tx.execute(
+        "INSERT INTO spaces (id, user_id, device_id, name, primary_folder_path, create_folder_path, pinned, sort_order, status, transport, conversation_origin, deleted_at, created_at, updated_at, source_kind, last_activity_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, 'active', 'local', NULL, -1, ?7, ?7, 'user', ?7)",
+        rusqlite::params![
+            id,
+            target_uid,
+            device_id,
+            source_space.name,
+            primary_path,
+            create_path.to_string_lossy(),
+            now
+        ],
+    )
+    .map_err(|error| format!("创建目标项目空间失败：{error}"))?;
+    for (index, path) in source_space.folders.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO space_folders (space_id, type, path, sort_order) VALUES (?1, 'local', ?2, ?3)",
+            rusqlite::params![id, path, index as i64],
+        )
+        .map_err(|error| format!("绑定目标项目文件夹失败：{error}"))?;
+    }
+    tx.commit()
+        .map_err(|error| format!("保存目标项目空间失败：{error}"))?;
+    Ok(Some(id))
+}
+
+/// 已关联的副本也要补齐新版 WorkBuddy 的账号内项目空间归属。
+/// 确认需要改写时先备份数据库；内容、会话 ID 与同步关联均不改动。
+fn repair_existing_copy_space(
+    context: &CopyContext,
+    source_session_id: &str,
+    target_session_id: &str,
+) -> Result<(), String> {
+    let source_db = context.source_paths.workbuddy_db();
+    let Some(source_conn) = open_db(&source_db, true) else {
+        return Err("无法读取来源会话，未修复项目归属".to_string());
+    };
+    let Some(source_row) =
+        read_source_session_row(&source_conn, source_session_id, context.source_uid)?
+    else {
+        return Ok(());
+    };
+    let source_space_id = source_row
+        .iter()
+        .find(|(name, _)| name == "space_id")
+        .and_then(|(_, value)| match value {
+            rusqlite::types::Value::Text(value) if !value.is_empty() => Some(value.as_str()),
+            _ => None,
+        });
+    let cwd =
+        source_row
+            .iter()
+            .find(|(name, _)| name == "cwd")
+            .and_then(|(_, value)| match value {
+                rusqlite::types::Value::Text(value) => Some(value.as_str()),
+                _ => None,
+            });
+    let metadata = source_space_metadata(&source_conn, source_space_id, context.source_uid, cwd)?;
+    let mut target_conn = open_db(&context.paths.workbuddy_db(), false)
+        .ok_or_else(|| "目标会话数据库无法打开，未修复项目归属".to_string())?;
+    if !column_exists(&target_conn, "sessions", "space_id") {
+        return Ok(());
+    }
+    let current_space_id: Option<String> = target_conn
+        .query_row(
+            "SELECT space_id FROM sessions WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![target_session_id, context.target_uid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("读取目标会话项目归属失败：{error}"))?
+        .flatten();
+
+    if let Some(space_id) = current_space_id.as_deref() {
+        if table_exists(&target_conn, "spaces")
+            && column_exists(&target_conn, "spaces", "user_id")
+            && column_exists(&target_conn, "spaces", "primary_folder_path")
+        {
+            let owner_and_primary: Option<(String, Option<String>)> = target_conn
+                .query_row(
+                    "SELECT user_id, primary_folder_path FROM spaces WHERE id = ?1",
+                    [space_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| format!("校验目标项目空间失败：{error}"))?;
+            if let Some((owner, primary)) = owner_and_primary {
+                for path in &metadata.folders {
+                    let is_bound = primary.as_deref() == Some(path.as_str())
+                        || (table_exists(&target_conn, "space_folders")
+                            && target_conn
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM space_folders WHERE space_id = ?1 AND path = ?2 AND type = 'local')",
+                                    rusqlite::params![space_id, path],
+                                    |row| row.get::<_, i64>(0),
+                                )
+                                .unwrap_or(0)
+                                == 1);
+                    if owner == context.target_uid && is_bound {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    let backup_path = context.paths.backup_root().join(format!(
+        "space-repair-{}-{}",
+        now_ms(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    backup_workbuddy_db(context.paths, &backup_path)?;
+    let Some(target_space_id) =
+        ensure_target_space(&mut target_conn, &metadata, context.target_uid)?
+    else {
+        return Ok(());
+    };
+    let changed = target_conn
+        .execute(
+            "UPDATE sessions SET space_id = ?1 WHERE id = ?2 AND user_id = ?3 AND deleted_at IS NULL",
+            rusqlite::params![target_space_id, target_session_id, context.target_uid],
+        )
+        .map_err(|error| format!("修复目标会话项目归属失败：{error}"))?;
+    if changed != 1 {
+        return Err("目标会话已变化，项目归属未修复".to_string());
+    }
+    Ok(())
 }
 
 /// 读取一行会话（列名 + 值，按源表列序），供跨库复制按目标列取交集。
@@ -1231,6 +1618,7 @@ fn copy_one_session(context: &CopyContext, cid: &str) -> Result<CopyOutcome, Str
 
     let resolution = resolve_target(context, cid)?;
     if let Some(session_id) = resolution.existing_link {
+        repair_existing_copy_space(context, cid, &session_id)?;
         return Ok(CopyOutcome::AlreadyLinked {
             session_id,
             group_id: resolution.group_id.unwrap_or_default(),
