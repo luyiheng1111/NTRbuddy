@@ -25,11 +25,6 @@ jobs:
             target: aarch64-apple-darwin
             bundle: dmg
             extension: dmg
-          - platform: macos-x64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            bundle: dmg
-            extension: dmg
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     defaults:
