@@ -697,10 +697,15 @@ pub fn set_rate_limit_hook_opt_out_at(path: &Path, opt_out: bool) -> std::io::Re
 // 自动轮换配置 / 日志（CodeBuddy CLI 账号轮换）
 // ---------------------------------------------------------------------------
 
-/// 默认自动轮换配置。
+pub const ROTATE_EXPIRY_ONLY: &str = "expiry_only";
+pub const ROTATE_EXPIRY_THEN_PREFERRED: &str = "expiry_then_preferred";
+
+/// 旧配置没有策略和名单，升级后仍只按临期轮换。
 pub fn default_auto_rotate_config() -> Value {
     json!({
         "enabled": false,
+        "strategy": ROTATE_EXPIRY_ONLY,
+        "preferred_account_ids": [],
         "check_interval_minutes": 5,
         "cooldown_minutes": 120,
         "min_gap_hours": 24,
@@ -710,39 +715,56 @@ pub fn default_auto_rotate_config() -> Value {
     })
 }
 
-/// 读取自动轮换配置（缺失/损坏时合并默认值）。
-pub fn load_auto_rotate_config() -> Value {
-    let mut cfg = default_auto_rotate_config();
-    let f = auto_rotate_config_file();
-    if f.exists() {
-        if let Ok(text) = std::fs::read_to_string(&f) {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
-                for (k, v) in map {
-                    cfg[k] = v;
-                }
-            }
-        }
+fn apply_auto_rotate_config(merged: &mut Value, input: &Value) {
+    if let Some(enabled) = input.get("enabled").and_then(Value::as_bool) {
+        merged["enabled"] = json!(enabled);
     }
-    cfg
-}
-
-/// 保存自动轮换配置（只保留已知字段）。
-pub fn save_auto_rotate_config(cfg: &Value) -> std::io::Result<()> {
-    let mut merged = default_auto_rotate_config();
-    let allowed: Vec<&str> = vec![
-        "enabled",
+    if let Some(strategy) = input.get("strategy") {
+        merged["strategy"] = if strategy == ROTATE_EXPIRY_THEN_PREFERRED {
+            json!(ROTATE_EXPIRY_THEN_PREFERRED)
+        } else {
+            json!(ROTATE_EXPIRY_ONLY)
+        };
+    }
+    if let Some(ids) = input.get("preferred_account_ids").and_then(Value::as_array) {
+        let mut seen = HashSet::new();
+        let ids: Vec<_> = ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.trim().is_empty() && seen.insert(*id))
+            .collect();
+        merged["preferred_account_ids"] = json!(ids);
+    }
+    for key in [
         "check_interval_minutes",
         "cooldown_minutes",
         "min_gap_hours",
         "min_urgency_hours",
         "active_guard_minutes",
-        "min_remaining_credits",
-    ];
-    for k in allowed {
-        if let Some(v) = cfg.get(k) {
-            merged[k] = v.clone();
+    ] {
+        if let Some(value) = input.get(key).and_then(Value::as_i64) {
+            merged[key] = json!(value);
         }
     }
+    if let Some(value) = input.get("min_remaining_credits").filter(|v| v.is_number()) {
+        merged["min_remaining_credits"] = value.clone();
+    }
+}
+
+pub fn load_auto_rotate_config() -> Value {
+    let mut cfg = default_auto_rotate_config();
+    if let Ok(text) = std::fs::read_to_string(auto_rotate_config_file()) {
+        if let Ok(value) = serde_json::from_str(&text) {
+            apply_auto_rotate_config(&mut cfg, &value);
+        }
+    }
+    cfg
+}
+
+/// 仅更新提交的已知字段，旧客户端改间隔、开关时保留策略和名单。
+pub fn save_auto_rotate_config(cfg: &Value) -> std::io::Result<()> {
+    let mut merged = load_auto_rotate_config();
+    apply_auto_rotate_config(&mut merged, cfg);
     std::fs::create_dir_all(store_dir())?;
     let content = serde_json::to_string_pretty(&merged).unwrap_or_default();
     atomic_write(&auto_rotate_config_file(), &content)
@@ -1137,6 +1159,49 @@ pub async fn http_request_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_rotate_config_keeps_legacy_policy_and_timers() {
+        let mut cfg = default_auto_rotate_config();
+        apply_auto_rotate_config(
+            &mut cfg,
+            &json!({
+                "enabled": true, "check_interval_minutes": 12, "cooldown_minutes": 45,
+                "min_gap_hours": 0, "min_urgency_hours": 48, "active_guard_minutes": 9,
+                "min_remaining_credits": 0.5, "unknown_field": true,
+            }),
+        );
+        assert_eq!(cfg["strategy"], "expiry_only");
+        assert_eq!(cfg["preferred_account_ids"], json!([]));
+        assert_eq!(cfg["enabled"], true);
+        assert_eq!(cfg["check_interval_minutes"], 12);
+        assert_eq!(cfg["cooldown_minutes"], 45);
+        assert_eq!(cfg["min_gap_hours"], 0);
+        assert_eq!(cfg["min_urgency_hours"], 48);
+        assert_eq!(cfg["active_guard_minutes"], 9);
+        assert_eq!(cfg["min_remaining_credits"], 0.5);
+        assert!(cfg.get("unknown_field").is_none());
+    }
+
+    #[test]
+    fn rotate_preference_ids_survive_old_client_saves_and_mode_changes() {
+        let mut cfg = default_auto_rotate_config();
+        apply_auto_rotate_config(
+            &mut cfg,
+            &json!({
+                "strategy": ROTATE_EXPIRY_THEN_PREFERRED,
+                "preferred_account_ids": ["b", "a", "b", "", " ", 2, null],
+            }),
+        );
+        apply_auto_rotate_config(&mut cfg, &json!({"enabled": true}));
+        assert_eq!(cfg["strategy"], ROTATE_EXPIRY_THEN_PREFERRED);
+        assert_eq!(cfg["preferred_account_ids"], json!(["b", "a"]));
+        apply_auto_rotate_config(&mut cfg, &json!({"strategy": "unknown"}));
+        assert_eq!(cfg["strategy"], ROTATE_EXPIRY_ONLY);
+        assert_eq!(cfg["preferred_account_ids"], json!(["b", "a"]));
+        apply_auto_rotate_config(&mut cfg, &json!({"preferred_account_ids": []}));
+        assert_eq!(cfg["preferred_account_ids"], json!([]));
+    }
 
     /// 回归 issue #94：网关 401 返回的整页 HTML 要归一化为可读信息，
     /// 不能把 `<html>…` 原样塞进通知与界面卡片。

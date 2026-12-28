@@ -1603,8 +1603,11 @@ mod tests {
             "请求时刻早于切换时刻的陈旧 429 不得归到新账号"
         );
 
-        // ③ 消费路径：该事件不入账（行照常消费，不重放）。
-        let mut state = State::default();
+        // ③ 已迁移的台账只观察新事件，避免一次性迁移也返回 changed。
+        let mut state = State {
+            attribution_version: 1,
+            ..State::default()
+        };
         assert_eq!(
             consume_with(&ctx, &mut state, STALE_CONSUME_AT),
             Some(false)
@@ -1733,7 +1736,10 @@ mod tests {
             Some(T0 + 900),
         )]);
 
-        let mut state = State::default();
+        let mut state = State {
+            attribution_version: 1,
+            ..State::default()
+        };
         assert_eq!(consume_with(&ctx, &mut state, T0 + 1_000), Some(false));
         assert!(state.events.is_empty());
         assert_eq!(state.last_event_at, None, "没有入账就不算事件时刻");
@@ -1794,8 +1800,6 @@ mod tests {
     #[test]
     fn entries_expire_at_their_reset_time() {
         let mut state = State {
-            offset: 0,
-            last_event_at: None,
             events: vec![StoredEntry {
                 account_id: "a".to_string(),
                 model: Some("hy3".to_string()),
@@ -1803,6 +1807,7 @@ mod tests {
                 first_seen_at: 1_000,
                 hit_count: 1,
             }],
+            ..State::default()
         };
         assert_eq!(
             live_entries(&mut state, 1_400).len(),

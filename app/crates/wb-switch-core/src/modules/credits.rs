@@ -222,6 +222,26 @@ fn resolve_expire_at(raw: &Value, now: i64) -> Option<i64> {
     expire_at.filter(|value| value.saturating_sub(now) <= far_future_ms)
 }
 
+/// 个人套餐的基础用量（与前端 credit-package-names 的商品码对应）。
+/// 奖励包也有 CycleStartTime / CycleEndTime，不能仅凭有周期就认作月度额度。
+fn monthly_reset_at(raw: &Value) -> Option<i64> {
+    let code = first_value(raw, &["PackageCode", "packageCode"])?.as_str()?;
+    match code {
+        "TCACA_code_002_AkiJS3ZHF5"
+        | "TCACA_code_005_maRGyrHhw1"
+        | "TCACA_code_008_cfWoLwvjU4"
+        | "TCACA_code_023_4xbGhMrE6q"
+        | "TCACA_code_026_BaESVICNoi"
+        | "TCACA_code_027_0FCGVA6vSa"
+        | "TCACA_code_035_ArVxJcGDsm"
+        | "TCACA_code_039_KRcQj7wUat"
+        | "TCACA_code_040_mi9rCYg46x" => {
+            parse_timestamp_ms(first_value(raw, &["CycleEndTime", "cycleEndTime"]))
+        }
+        _ => None,
+    }
+}
+
 fn resource_summary(raw: &Value, now: i64) -> Value {
     let slice = first_value(raw, &["SlicePeriodUsageDetails", "slicePeriodUsageDetails"])
         .and_then(Value::as_array)
@@ -276,6 +296,14 @@ fn resource_summary(raw: &Value, now: i64) -> Value {
         .unwrap_or_else(|| (total - remaining).max(0.0))
         .max(0.0);
     let expire_at = resolve_expire_at(raw, now);
+    let starts_at = parse_timestamp_ms(first_value(
+        raw,
+        &["DeductionStartTime", "deductionStartTime"],
+    ))
+    .max(parse_timestamp_ms(first_value(
+        raw,
+        &["CycleStartTime", "cycleStartTime"],
+    )));
     let expired = expire_at.map(|value| value <= now).unwrap_or(false);
     let expiring_soon = expire_at
         .map(|value| value > now && value - now <= EXPIRING_SOON_DAYS * 24 * 3600 * 1000)
@@ -291,6 +319,8 @@ fn resource_summary(raw: &Value, now: i64) -> Value {
         "remaining": remaining,
         "used": used,
         "status": status,
+        "startsAt": starts_at,
+        "monthlyResetAt": monthly_reset_at(raw),
         "expireAt": expire_at,
         "expired": expired,
         "expiringSoon": expiring_soon,
@@ -879,6 +909,7 @@ struct EnterpriseUsage {
     limit_num: f64,
     /// 已用量。
     used: f64,
+    cycle_start_at: Option<i64>,
     /// 周期重置时间（毫秒时间戳）；解析失败为 `None`，不阻塞展示。
     cycle_reset_at: Option<i64>,
 }
@@ -905,11 +936,18 @@ fn parse_enterprise_usage(response: &Value) -> Option<EnterpriseUsage> {
             .filter(|value| value.is_finite())
             .unwrap_or(0.0)
             .max(0.0);
-        let cycle_reset_at =
-            parse_timestamp_ms(first_value(payload, &["cycleResetTime", "CycleResetTime"]));
+        let cycle_start_at = parse_timestamp_ms(first_value(
+            payload,
+            &["cycleStartTime", "CycleStartTime", "cycle_start_time"],
+        ));
+        let cycle_reset_at = parse_timestamp_ms(first_value(
+            payload,
+            &["cycleResetTime", "CycleResetTime", "cycle_reset_time"],
+        ));
         return Some(EnterpriseUsage {
             limit_num,
             used,
+            cycle_start_at,
             cycle_reset_at,
         });
     }
@@ -962,6 +1000,8 @@ fn enterprise_credit_result(account: &Value, response: &Value, now: i64) -> Valu
         "remaining": remaining,
         "used": usage.used,
         "status": Value::Null,
+        "startsAt": usage.cycle_start_at,
+        "monthlyResetAt": usage.cycle_reset_at,
         "expireAt": usage.cycle_reset_at,
         "expired": false,
         "expiringSoon": false,
@@ -1580,6 +1620,46 @@ mod tests {
             now,
         );
         assert_eq!(resource["expireAt"].as_i64(), Some(deduction_end));
+        assert_eq!(resource["monthlyResetAt"].as_i64(), Some(cycle_end));
+    }
+
+    #[test]
+    fn rewards_and_purchases_with_cycles_are_not_monthly_plan_credit() {
+        let now = 1_800_000_000_000_i64;
+        let reset = now + 20 * 86_400_000;
+        for code in [
+            "TCACA_code_007_nzdH5h4Nl0",
+            "TCACA_code_009_0XmEQc2xOf",
+            "unknown",
+        ] {
+            let resource = resource_summary(
+                &json!({
+                    "PackageCode": code, "CycleCapacityRemain": 2000,
+                    "CycleStartTime": now - 10 * 86_400_000, "CycleEndTime": reset,
+                    "DeductionStartTime": now + 1, "DeductionEndTime": reset,
+                }),
+                now,
+            );
+            assert_eq!(resource["startsAt"], now + 1);
+            assert_eq!(resource["expireAt"], reset);
+            assert!(resource["monthlyResetAt"].is_null());
+        }
+    }
+
+    #[test]
+    fn monthly_reset_is_distinct_from_the_end_of_the_subscription() {
+        let now = 1_800_000_000_000_i64;
+        let resource = resource_summary(
+            &json!({
+                "packageCode": "TCACA_code_008_cfWoLwvjU4",
+                "cycleStartTime": now, "cycleEndTime": now + 86_400_000,
+                "deductionEndTime": now + 60 * 86_400_000,
+            }),
+            now,
+        );
+        assert_eq!(resource["startsAt"], now);
+        assert_eq!(resource["monthlyResetAt"], now + 86_400_000);
+        assert_eq!(resource["expireAt"], now + 60 * 86_400_000);
     }
 
     #[test]
@@ -1749,7 +1829,7 @@ mod tests {
             &account,
             &json!({
                 "code": 0,
-                "data": {"credit": 500, "limitNum": 2000, "cycleResetTime": cycle_reset_at}
+                "data": {"credit": 500, "limitNum": 2000, "cycleStartTime": now, "cycleResetTime": cycle_reset_at}
             }),
             now,
         );
@@ -1767,7 +1847,12 @@ mod tests {
         assert_eq!(resources[0]["total"], 2000.0);
         assert_eq!(resources[0]["remaining"], 1500.0);
         assert_eq!(resources[0]["used"], 500.0);
+        assert_eq!(resources[0]["startsAt"], now);
         assert_eq!(resources[0]["expireAt"].as_i64(), Some(cycle_reset_at));
+        assert_eq!(
+            resources[0]["monthlyResetAt"].as_i64(),
+            Some(cycle_reset_at)
+        );
     }
 
     #[test]

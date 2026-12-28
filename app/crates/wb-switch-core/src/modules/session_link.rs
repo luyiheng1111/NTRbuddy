@@ -1728,8 +1728,6 @@ mod tests {
                 account_id: None,
                 uid: "uid-a".to_string(),
                 session_id: "sess-1".to_string(),
-                conversation_title: String::new(),
-                custom_title: None,
             },
             target: OperationMember {
                 account_id: None,
@@ -3131,6 +3129,8 @@ mod tests {
                 account_id: None,
                 uid: "uid-a".to_string(),
                 session_id: "sess-1".to_string(),
+                conversation_title: String::new(),
+                custom_title: None,
                 raw_digest: "raw-a".to_string(),
                 normalized_digest: "norm-a".to_string(),
                 record_count: 3,

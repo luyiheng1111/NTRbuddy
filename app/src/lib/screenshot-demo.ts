@@ -480,7 +480,7 @@ function rateLimits(): RateLimitsPayload {
 }
 
 function rotateConfig(): AutoRotateConfig {
-  return { enabled: true, check_interval_minutes: 15, cooldown_minutes: 120, min_gap_hours: 24, min_urgency_hours: 72, active_guard_minutes: 30, min_remaining_credits: 50 };
+  return { enabled: true, strategy: "expiry_only", preferred_account_ids: [], check_interval_minutes: 15, cooldown_minutes: 120, min_gap_hours: 24, min_urgency_hours: 72, active_guard_minutes: 30, min_remaining_credits: 50 };
 }
 
 /** 限额 hook 演示状态：三处配置都显示为已安装。 */

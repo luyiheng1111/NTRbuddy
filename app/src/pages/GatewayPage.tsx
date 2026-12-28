@@ -345,7 +345,12 @@ export default function GatewayPage() {
           <span className="text-muted-foreground">
             自动换号：{rotateStatus ? (rotateStatus.config.enabled ? "已开启" : "未开启") : "读取中"}
           </span>
-          <span className="text-muted-foreground">按积分到期策略定时切换；请求失败时不会即时换号重试</span>
+          {rotateStatus && (
+            <span className="text-muted-foreground">
+              {rotateStatus.config.strategy === "expiry_then_preferred" ? "临期优先＋指定账号优先" : "仅临期优先"}
+              ，定时检查，请求失败时不会即时换号重试
+            </span>
+          )}
         </div>
 
         {live && host ? (

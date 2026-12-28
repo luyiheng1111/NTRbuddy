@@ -2988,6 +2988,7 @@ mod tests {
                 account_id: Some("acc-current".to_string()),
                 updated_at: Some(2_000),
                 switched_at: Some(2_000),
+                history: Vec::new(),
             },
         );
         assert_eq!(resolved.len(), 1);
@@ -3007,6 +3008,7 @@ mod tests {
                 account_id: None,
                 updated_at: None,
                 switched_at: None,
+                history: Vec::new(),
             },
         );
         assert!(resolved.is_empty());

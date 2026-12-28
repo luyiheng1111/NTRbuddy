@@ -987,14 +987,24 @@ export function saveAutoTravelConfig(config: TravelConfig): Promise<TravelConfig
   });
 }
 
-export function getAutoRotateConfig(): Promise<AutoRotateConfig> {
-  return call("get_auto_rotate_config");
+function normalizeRotateConfig(config: AutoRotateConfig): AutoRotateConfig {
+  return {
+    ...config,
+    strategy: config.strategy === "expiry_then_preferred" ? config.strategy : "expiry_only",
+    preferred_account_ids: config.preferred_account_ids ?? [],
+  };
 }
 
-export function saveAutoRotateConfig(config: AutoRotateConfig): Promise<AutoRotateConfig> {
-  return call("save_auto_rotate_config", {
-    config: config as unknown as Record<string, unknown>,
-  });
+export async function getAutoRotateConfig(): Promise<AutoRotateConfig> {
+  return normalizeRotateConfig(await call("get_auto_rotate_config"));
+}
+
+export async function saveAutoRotateConfig(config: AutoRotateConfig): Promise<AutoRotateConfig> {
+  // HTTP 收扁平配置并返回 { ok, config }，Tauri 命令收 { config } 并直接返回配置。
+  const result = await call<AutoRotateConfig | { config: AutoRotateConfig }>(
+    "save_auto_rotate_config", isWebui() ? { ...config } : { config },
+  );
+  return normalizeRotateConfig("config" in result ? result.config : result);
 }
 
 export function getRotateStatus(): Promise<RotateStatus> {

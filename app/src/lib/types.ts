@@ -548,6 +548,8 @@ export interface RateLimitConfig {
 
 export interface AutoRotateConfig {
   enabled: boolean;
+  strategy: "expiry_only" | "expiry_then_preferred";
+  preferred_account_ids: string[];
   check_interval_minutes: number;
   cooldown_minutes: number;
   min_gap_hours: number;
@@ -581,6 +583,8 @@ export interface CreditResource {
   remaining: number;
   used: number;
   status: number | null;
+  startsAt?: number | null;
+  monthlyResetAt?: number | null;
   expireAt: number | null;
   expired: boolean;
   expiringSoon: boolean;

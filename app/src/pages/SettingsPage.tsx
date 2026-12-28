@@ -25,8 +25,10 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { TimePicker } from "@/components/ui/time-picker";
@@ -54,7 +56,7 @@ import type {
 import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
 import { useUpdateState } from "@/lib/use-update-state";
 import { cn } from "@/lib/utils";
-import { accountVariant, variantSupportsCheckin, variantSupportsTravel, variantUsesIntlCodebuddyIde } from "@/lib/variant";
+import { accountVariant, variantLabel, variantSupportsCheckin, variantSupportsTravel, variantUsesIntlCodebuddyIde } from "@/lib/variant";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
 import { DemoAction } from "@/components/demo-action";
 import { CodeBuddyAiIdeMark, CodeBuddyCnIdeMark, CodeBuddyMark, JetbrainsMark, VscodeExtMark, WorkBuddyAiMark, WorkBuddyMark } from "@/components/product-marks";
@@ -357,7 +359,6 @@ function AutoCheckinCard() {
   /** 自动旅行与自动签到同卡，按档位决定是否渲染该行（国际版无成长中心）。 */
   const variant = useAccountsStore((s) => s.variant);
   const accounts = useAccountsStore((s) => s.accounts);
-  const fetchAll = useAccountsStore((s) => s.fetchAll);
   const [cfg, setCfg] = useState<CheckinConfig | null>(null);
   /** 显示草稿的同步镜像：事件回调与异步回读都要读最新值，state 只负责渲染。 */
   const draftRef = useRef<CheckinConfig | null>(null);
@@ -384,11 +385,6 @@ function AutoCheckinCard() {
   useEffect(() => {
     void loadConfig();
   }, []);
-
-  // 账号列表来自全局 store：为空时补拉一次（只取状态与账号，不拉积分）。
-  useEffect(() => {
-    if (accounts.length === 0) void fetchAll();
-  }, [accounts.length, fetchAll]);
 
   // 日志懒加载：展开时才请求，每次展开重新拉取；收起态无可见列表，不请求。
   useEffect(() => {
@@ -871,7 +867,14 @@ function AutoTravelRow() {
 
 /** 自动轮换配置（CodeBuddy CLI）+ 手动检查 + 日志。 */
 function AutoRotateCard() {
+  const accounts = useAccountsStore((s) => s.accounts);
+  const loadingAccounts = useAccountsStore((s) => s.loading);
+  const accountsError = useAccountsStore((s) => s.error);
   const [cfg, setCfg] = useState<AutoRotateConfig | null>(null);
+  const preferSelected = cfg?.strategy === "expiry_then_preferred";
+  const selected = new Set(cfg?.preferred_account_ids);
+  const selectedCount = accounts.filter((account) => selected.has(account.id)).length;
+  const emptyAccountsLabel = loadingAccounts ? "正在读取账号…" : accountsError ? "账号读取失败" : "暂无账号";
   const [status, setStatus] = useState<RotateStatus | null>(null);
   /** 显示草稿的同步镜像：事件回调与异步回读都要读最新值，state 只负责渲染。 */
   const draftRef = useRef<AutoRotateConfig | null>(null);
@@ -971,6 +974,24 @@ function AutoRotateCard() {
     enqueueRotateSave({ enabled }, { title: enabled ? "自动轮换已开启" : "自动轮换已关闭" });
   }
 
+  function onStrategyChange(value: string) {
+    const current = draftRef.current;
+    if (!current || (value !== "expiry_only" && value !== "expiry_then_preferred")) return;
+    updateCfg({ ...current, strategy: value });
+    enqueueRotateSave({ strategy: value }, { title: "轮换策略已保存" });
+  }
+
+  function onPreferredChange(id: string, checked: boolean) {
+    const current = draftRef.current;
+    if (current?.strategy !== "expiry_then_preferred") return;
+    const ids = new Set(current.preferred_account_ids);
+    if (checked) ids.add(id);
+    else ids.delete(id);
+    const edits = { preferred_account_ids: accounts.map((a) => a.id).filter((key) => ids.has(key)) };
+    updateCfg({ ...current, ...edits });
+    enqueueRotateSave(edits);
+  }
+
   /** 数字参数：失焦 / 回车提交；空值回退原值，越界收敛，与落盘值相同则不发请求。 */
   function onNumberCommit(key: RotateNumberKey, raw: string) {
     const current = draftRef.current;
@@ -1008,6 +1029,7 @@ function AutoRotateCard() {
   async function runNow() {
     setBusy(true);
     try {
+      await chainRef.current;
       const res = await api.runRotate();
       // webui 没有事件通道：手动检查的推迟提示只能从返回值里取（桌面端由
       // `rotate-deferred` 事件统一弹出，避免同一件事弹两次）。
@@ -1019,10 +1041,12 @@ function AutoRotateCard() {
           ? `已切换到 ${res.to ?? "目标账号"}`
           : res.status === "disabled"
             ? "自动轮换未启用（请在下方开启后重试）"
-            : (res.reason ?? `检查完成：${res.status}`);
+            : (res.reason ?? res.error ?? `检查完成：${res.status}`);
       if (res.status === "error") toast.error(text);
       else toast.success(text);
-      void loadConfig();
+      void api.getRotateStatus().then(setStatus).catch((e) => {
+        toast.error("轮换状态刷新失败", { description: api.asError(e) });
+      });
       if (logsOpen) void loadLogs();
     } catch (e) {
       toast.error("轮换检查失败", { description: api.asError(e) });
@@ -1091,6 +1115,72 @@ function AutoRotateCard() {
               }
             >
               <div className={INSET_PANEL}>
+                <SettingsFieldRow
+                  className={PANEL_ROW}
+                  label="轮换策略"
+                  htmlFor="ar-strategy"
+                  description="先使用紧迫阈值内最早到期的积分。"
+                >
+                  <Select value={cfg.strategy} onValueChange={onStrategyChange}>
+                    <DemoAction className="w-full sm:w-auto">
+                      <SelectTrigger id="ar-strategy" aria-label="轮换策略" size="sm" className="w-full sm:w-60">
+                        <SelectValue />
+                      </SelectTrigger>
+                    </DemoAction>
+                    <SelectContent>
+                      <SelectItem value="expiry_only">仅临期优先</SelectItem>
+                      <SelectItem value="expiry_then_preferred">临期优先＋指定账号优先</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingsFieldRow>
+                <SettingsFieldRow
+                  className={PANEL_ROW}
+                  label="优先账号"
+                  htmlFor="ar-preferred"
+                  description={preferSelected
+                    ? "无临期积分时，优先使用最早重置的月度额度。同日重置时沿用当前账号。"
+                    : "切换到指定账号优先后生效。已选名单会保留。"}
+                >
+                  <Popover>
+                    <DemoAction className="w-full sm:w-auto">
+                      <PopoverTrigger asChild disabled={!preferSelected || accounts.length === 0}>
+                        <Button
+                          id="ar-preferred"
+                          variant="outline"
+                          size="sm"
+                          className="w-full justify-between font-normal sm:w-60"
+                        >
+                          {accounts.length === 0 ? emptyAccountsLabel : selectedCount ? `已选 ${selectedCount} 个账号` : "选择账号（可多选）"}
+                          <ChevronDown className="opacity-50" />
+                        </Button>
+                      </PopoverTrigger>
+                    </DemoAction>
+                    <PopoverContent
+                      aria-label="优先账号"
+                      align="end"
+                      className="max-h-[min(20rem,var(--radix-popover-content-available-height))] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto p-1.5"
+                    >
+                      {accounts.map((account) => (
+                        <label
+                          key={account.id}
+                          className="flex cursor-pointer items-center gap-3 rounded-md px-2.5 py-2 hover:bg-accent focus-within:bg-accent"
+                        >
+                          <Checkbox
+                            checked={selected.has(account.id)}
+                            onCheckedChange={(checked) => onPreferredChange(account.id, checked === true)}
+                          />
+                          <span className="min-w-0">
+                            <span className="block truncate text-sm">{displayName(account)}</span>
+                            <span className="block truncate text-xs text-muted-foreground">
+                              {variantLabel(accountVariant(account))}{account.isEnterprise ? " · 企业配额" : ""}
+                              {" · "}{account.uid || account.id}
+                            </span>
+                          </span>
+                        </label>
+                      ))}
+                    </PopoverContent>
+                  </Popover>
+                </SettingsFieldRow>
                 <NumberSettingRow
                   className={PANEL_ROW}
                   id="ar-interval"
@@ -1113,7 +1203,7 @@ function AutoRotateCard() {
                   className={PANEL_ROW}
                   id="ar-gap"
                   spec={ROTATE_NUMBER_FIELDS.min_gap_hours}
-                  description="小时"
+                  description="小时，仅在同一优先级内比较"
                   value={numDraft.min_gap_hours ?? String(cfg.min_gap_hours)}
                   onChange={(text) => onNumberChange("min_gap_hours", text)}
                   onCommit={(raw) => onNumberCommit("min_gap_hours", raw)}
@@ -1131,13 +1221,16 @@ function AutoRotateCard() {
                   className={cn(PANEL_ROW, "border-b-0")}
                   id="ar-min"
                   spec={ROTATE_NUMBER_FIELDS.min_remaining_credits}
-                  description="低于此值时不切换"
+                  description="该优先级的有效积分低于此值时不切入"
                   value={numDraft.min_remaining_credits ?? String(cfg.min_remaining_credits)}
                   onChange={(text) => onNumberChange("min_remaining_credits", text)}
                   onCommit={(raw) => onNumberCommit("min_remaining_credits", raw)}
                 />
                 <p className="pt-1 text-[13px] leading-5 text-muted-foreground">
-                  切换时机：目标账号剩余到期时间少于「紧迫阈值」且比当前账号早超过「差异阈值」，且目标剩余积分不低于「最小剩余积分」。检测到有 CodeBuddy CLI 会话在运行时，本次轮换会跳过并在当日最多提示 5 次；重启 CLI 后新账号才会生效。
+                  {preferSelected
+                    ? "没有临期积分和可优先使用的月度额度时，当前账号有余额就继续用，否则选择其他可用账号。"
+                    : "仅在有积分进入到期紧迫阈值时切换。"}
+                  冷却期内或有 CodeBuddy CLI 会话在运行时暂停切换。因会话推迟的提醒每天最多 5 次。
                 </p>
               </div>
             </AccordionSettingsRow>
@@ -2056,6 +2149,13 @@ function RateLimitCard() {
 
 /** 设置页：演示模式不渲染自动签到；Agent Companion 只在桌面正式版显示。 */
 export default function SettingsPage() {
+  // 签到和轮换共用全部档位的账号，直接打开设置页时也要加载。
+  const accountCount = useAccountsStore((s) => s.accounts.length);
+  const fetchAll = useAccountsStore((s) => s.fetchAll);
+  useEffect(() => {
+    if (!accountCount) void fetchAll();
+  }, [accountCount, fetchAll]);
+
   return (
     <div className="mx-auto min-w-0 w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <header className="mb-10 sm:mb-12">

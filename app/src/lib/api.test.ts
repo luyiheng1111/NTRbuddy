@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getCreditExpiry, getStatus } from "./api";
+import { getAutoRotateConfig, getCreditExpiry, getStatus, saveAutoRotateConfig } from "./api";
+import type { AutoRotateConfig } from "./types";
 
 /**
  * webui（浏览器）模式下的 HTTP 请求地址构造。
@@ -87,5 +88,38 @@ describe("webui httpCall URL 构造", () => {
       "message",
       "无法连接 codebuddy-ntr 服务，请先运行 `codebuddy-ntr`",
     );
+  });
+});
+
+describe("自动轮换配置", () => {
+  const legacy = {
+    enabled: true, check_interval_minutes: 15, cooldown_minutes: 90,
+    min_gap_hours: 24, min_urgency_hours: 72, min_remaining_credits: 0, active_guard_minutes: 30,
+  };
+  const config: AutoRotateConfig = {
+    ...legacy, strategy: "expiry_then_preferred", preferred_account_ids: ["a", "b", "c", "d"],
+  };
+
+  it("旧配置仍只按临期切换，保留原来的时间参数", async () => {
+    stubFetch(async () => Response.json(legacy));
+    expect(await getAutoRotateConfig()).toEqual({
+      ...legacy, strategy: "expiry_only", preferred_account_ids: [],
+    });
+  });
+
+  it("Web 端提交扁平配置并从响应中取回保存的值", async () => {
+    const saved = { ...config, preferred_account_ids: ["a", "b"] };
+    const fetchMock = stubFetch(async () => Response.json({ ok: true, config: saved }));
+    expect(await saveAutoRotateConfig(config)).toEqual(saved);
+    expect(fetchMock).toHaveBeenCalledWith("/api/rotate/config", expect.objectContaining({
+      method: "POST", body: JSON.stringify(config),
+    }));
+  });
+
+  it("桌面端仍使用 Tauri 的 config 参数并直接回读配置", async () => {
+    const invoke = vi.fn().mockResolvedValue(config);
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke } });
+    expect(await saveAutoRotateConfig(config)).toEqual(config);
+    expect(invoke).toHaveBeenCalledWith("save_auto_rotate_config", { config }, undefined);
   });
 });
