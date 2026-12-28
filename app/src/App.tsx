@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { BrowserRouter, HashRouter, Navigate, NavLink, Outlet, Route, Routes } from "react-router-dom";
 import { ArrowUp, Link2, Loader2, MessagesSquare, Network, Play, Settings, Sparkles, Square, User } from "lucide-react";
@@ -107,6 +108,29 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
   const snapshot = useUpdateState();
   const [dialogOpen, setDialogOpen] = useState(false);
 
+  useEffect(() => {
+    if (!api.isDesktop() || demoModeEnabled) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<string>("update-available", ({ payload: latest }) => {
+      if (disposed || !latest) return;
+      toast.info(`发现 NTRbuddy v${latest}`, {
+        id: `update-${latest}`,
+        duration: 10_000,
+        action: { label: "查看更新", onClick: () => setDialogOpen(true) },
+      });
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch(() => {
+      // 事件不可用时侧栏仍保留更新入口。
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // 阶段由 Rust 更新服务经 `update-state` 推送（托盘同源），前端不再轮询检查。
   // 已知目标版本时，检查中 / 失败也要保留入口，与托盘「升级到 vX / 点击重试」对齐。
   const hasKnownTarget = Boolean(snapshot.latest);
@@ -126,13 +150,13 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
           ? "更新失败，点击重试"
           : snapshot.phase === "checking"
             ? "正在检查…"
-            : "更新";
+            : `查看 v${snapshot.latest} 更新`;
 
   return (
     <>
       <section className="mt-auto border-t border-sidebar-border px-2 pt-3 text-xs">
         {api.isDesktop() ? <GatewayFooter running={running} /> : null}
-        <div className="flex min-h-8 items-center gap-2 pl-4 text-[13px] text-sidebar-foreground">
+        <div className="flex min-h-8 flex-wrap items-center gap-1.5 pl-2 text-[13px] text-sidebar-foreground">
           {!api.isDesktop() ? (
             <>
               <StatusDot on={Boolean(running)} />
@@ -146,8 +170,8 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
                 <TooltipTrigger asChild>
                   <Button
                     type="button"
-                    size="icon"
-                    className="size-5 rounded-full p-0"
+                    size="sm"
+                    className="h-6 gap-1 rounded-full px-2 text-[11px]"
                     aria-label={updateHint}
                     onClick={() => setDialogOpen(true)}
                   >
@@ -156,6 +180,7 @@ function UpdateCenter({ running }: { running: boolean | undefined }) {
                     ) : (
                       <ArrowUp className="size-3" strokeWidth={2.5} aria-hidden="true" />
                     )}
+                    {snapshot.phase === "readyToRestart" ? "重启升级" : `新版 v${snapshot.latest}`}
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="top">{updateHint}</TooltipContent>

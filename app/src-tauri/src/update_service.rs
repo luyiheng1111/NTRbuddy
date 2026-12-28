@@ -4,8 +4,7 @@
 //! `update-state` → 刷新托盘菜单；前端只订阅事件，不再自己调用 JS 版 updater。
 //! 主窗口关闭（轻量模式、隐藏到托盘）时托盘仍可独立走完 检查 → 下载 → 重启。
 //!
-//! 检查复用 `wb_switch_core::modules::update::update_check`（release 资产端点 + 302 兜底，
-//! 不占 GitHub API 配额）；下载走 tauri-plugin-updater 的 Rust API（签名校验在
+//! 检查复用 `wb_switch_core::modules::update::update_check`。下载走 tauri-plugin-updater 的 Rust API（签名校验在
 //! `Update::download` 内部完成），代理取自 `update::load_github_config()` 的 `proxy`。
 //!
 //! **安装时机**：下载完成的包暂存在内存（`PACKAGE`），由用户点「重启以完成升级」时才
@@ -13,21 +12,22 @@
 //! macOS 安装可能触发 `/Applications` 写授权，放在用户主动动作时语义才自然。
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_updater::UpdaterExt;
+use tokio::sync::watch;
 
 use wb_switch_core::modules::config::now_secs;
 use wb_switch_core::modules::update;
 
-/// 后台首次检查延迟：启动 15 秒后（替代前端 30 分钟轮询的首屏延迟）。
-pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
-/// 后台检查间隔（30 分钟）。
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+static SCHEDULE: LazyLock<watch::Sender<Duration>> =
+    LazyLock::new(|| watch::channel(FIRST_CHECK_DELAY).0);
 
 const BUSY_MESSAGE: &str = "更新任务正在进行中，请稍候";
 const NO_PACKAGE_MESSAGE: &str = "没有可安装的更新包，请先下载更新包";
@@ -44,7 +44,7 @@ pub enum UpdatePhase {
     Checking,
     /// 已是最新版本。
     UpToDate,
-    /// 有新版且可下载。
+    /// 有新版，可打开发布页或下载签名包。
     Available,
     /// 正在后台下载更新包。
     Downloading,
@@ -61,6 +61,8 @@ pub struct UpdateSnapshot {
     pub phase: UpdatePhase,
     /// 目标版本号（无 `v` 前缀）；检查失败或已是最新时为 None。
     pub latest: Option<String>,
+    pub release_url: Option<String>,
+    pub can_install: bool,
     /// 下载进度（0-100）；总量未知（无 `Content-Length`）时为 None。
     pub percent: Option<u8>,
     /// 错误 / 提示文案。
@@ -74,6 +76,8 @@ impl UpdateSnapshot {
         Self {
             phase: UpdatePhase::Idle,
             latest: None,
+            release_url: None,
+            can_install: false,
             percent: None,
             message: None,
             checked_at: None,
@@ -174,6 +178,7 @@ fn apply_check_result(result: &Value) -> UpdateSnapshot {
         }
         snapshot.percent = None;
         if result.get("ok").and_then(Value::as_bool) != Some(true) {
+            snapshot.checked_at = Some(now_secs());
             // 已有明确目标版本时（Available 被后台复查带进 Checking、或下载失败后
             // 再检查），失败不得清掉升级入口：否则 30 分钟后台检查一旦网络失败，
             // 托盘会从「升级到 vX」变成「检查更新失败」。
@@ -189,6 +194,8 @@ fn apply_check_result(result: &Value) -> UpdateSnapshot {
             }
             snapshot.phase = UpdatePhase::Error;
             snapshot.latest = None;
+            snapshot.can_install = false;
+            snapshot.release_url = result["releaseUrl"].as_str().map(str::to_owned);
             snapshot.message = result
                 .get("message")
                 .and_then(Value::as_str)
@@ -210,6 +217,8 @@ fn apply_check_result(result: &Value) -> UpdateSnapshot {
             UpdatePhase::UpToDate
         };
         snapshot.latest = has_update.then_some(latest);
+        snapshot.can_install = has_update && result["canInstall"] == true;
+        snapshot.release_url = result["releaseUrl"].as_str().map(str::to_owned);
         snapshot.message = None;
         snapshot.checked_at = result
             .get("checkedAt")
@@ -289,6 +298,15 @@ fn should_rebuild_menu(percent: u8) -> bool {
 ///
 /// 已有更新任务在跑时直接返回忙碌错误，不并发触发第二次检查。
 pub async fn check<R: Runtime>(app: &AppHandle<R>, proxy: Option<&str>, force: bool) -> Value {
+    let result = check_once(app, proxy, force).await;
+    if result["error"] != BUSY_MESSAGE {
+        // 从本次手动检查完成后计时，避免刚点完检查又触发启动检查。
+        SCHEDULE.send_replace(next_check_delay(result["ok"] == true));
+    }
+    result
+}
+
+async fn check_once<R: Runtime>(app: &AppHandle<R>, proxy: Option<&str>, force: bool) -> Value {
     let Some(_busy) = BusyGuard::acquire() else {
         // 互斥拒绝不写日志到 stderr 之外：托盘文案已表达同一件事。
         eprintln!("[更新] 已有任务在跑，跳过本次检查");
@@ -323,6 +341,10 @@ pub fn start_download<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         eprintln!("[更新] 已有任务在跑，跳过本次下载");
         return Err(BUSY_MESSAGE.to_string());
     };
+    let state = snapshot();
+    if !state.can_install || !matches!(state.phase, UpdatePhase::Available | UpdatePhase::Error) {
+        return Err("当前版本请从 GitHub 发布页下载安装包".into());
+    }
     eprintln!("[更新] 启动下载任务");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -415,16 +437,92 @@ pub async fn restart<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     }
 }
 
-/// 后台定时检查：首次延迟 [`FIRST_CHECK_DELAY`]，之后每 [`CHECK_INTERVAL`] 一次。
-///
-/// 常驻循环随进程存活，轻量模式（WebView 销毁）与主窗口关闭时同样在跑；
-/// 未带 force 走 core 的 6 小时缓存，因此多数轮次不发网络请求。
-pub fn spawn_periodic_check(app: AppHandle) {
+/// 更新开关或代理保存后立即重新读取设置，仍只保留一个定时任务。
+pub fn config_changed() {
+    SCHEDULE.send_replace(Duration::ZERO);
+}
+
+fn next_check_delay(success: bool) -> Duration {
+    if success {
+        update::CHECK_INTERVAL
+    } else {
+        RETRY_DELAY
+    }
+}
+
+fn can_auto_check(cfg: &Value, phase: UpdatePhase) -> bool {
+    update::auto_check_enabled(cfg)
+        && !matches!(
+            phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::ReadyToRestart
+        )
+}
+
+async fn wait_for_next_check(schedule: &mut watch::Receiver<Duration>, mut delay: Duration) {
+    loop {
+        tokio::select! {
+            biased;
+            Ok(()) = schedule.changed() => delay = *schedule.borrow_and_update(),
+            _ = tokio::time::sleep(delay) => return,
+        }
+    }
+}
+
+fn announcement<'a>(
+    previous: Option<&str>,
+    last_announced: Option<&str>,
+    result: &'a Value,
+) -> Option<&'a str> {
+    if result["ok"] != true || result["hasUpdate"] != true {
+        return None;
+    }
+    let version = result["latest"].as_str()?;
+    (!version.is_empty() && Some(version) != previous && Some(version) != last_announced)
+        .then_some(version)
+}
+
+/// 关闭主窗口后仍检查。前台用应用内提醒，后台用系统通知。
+pub fn spawn_periodic_check<R: Runtime>(app: AppHandle<R>) {
+    let mut schedule = SCHEDULE.subscribe();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(FIRST_CHECK_DELAY).await;
+        let mut delay = FIRST_CHECK_DELAY;
+        let mut last_announced: Option<String> = None;
         loop {
-            let _ = check(&app, None, false).await;
-            tokio::time::sleep(CHECK_INTERVAL).await;
+            wait_for_next_check(&mut schedule, delay).await;
+            let cfg = update::load_github_config();
+            let previous = snapshot();
+            if !can_auto_check(&cfg, previous.phase) {
+                delay = update::CHECK_INTERVAL;
+                continue;
+            }
+            // 每次到期都联网，避免复用上次检查的缓存。
+            let result = check_once(&app, None, true).await;
+            delay = next_check_delay(result["ok"] == true);
+            let Some(version) = announcement(
+                previous.latest.as_deref(),
+                last_announced.as_deref(),
+                &result,
+            ) else {
+                continue;
+            };
+            if schedule.has_changed().unwrap_or(false)
+                || !update::auto_check_enabled(&update::load_github_config())
+            {
+                continue;
+            }
+            last_announced = Some(version.to_owned());
+            if app
+                .get_webview_window("main")
+                .is_some_and(|w| w.is_focused().unwrap_or(false))
+            {
+                let _ = app.emit("update-available", version);
+            } else {
+                notify(
+                    &app,
+                    &format!("NTRbuddy v{version} 已发布"),
+                    "从托盘或设置页查看更新",
+                );
+            }
         }
     });
 }
@@ -528,7 +626,7 @@ fn take_package() -> Option<DownloadedPackage> {
 }
 
 /// 公开更新页地址（按当前更新源配置拼装，与 core 的 `update_check` 同源）。
-fn release_url() -> String {
+pub(crate) fn release_url() -> String {
     let config = update::load_github_config();
     let owner = config
         .get("owner")
@@ -600,6 +698,91 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = UpdateSnapshot::idle();
         BUSY.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn first_check_is_visible_soon_after_launch() {
+        assert!(FIRST_CHECK_DELAY <= Duration::from_secs(5));
+        assert_eq!(next_check_delay(true), Duration::from_secs(30 * 60));
+        assert_eq!(next_check_delay(false), Duration::from_secs(5 * 60));
+    }
+
+    #[test]
+    fn only_new_successful_results_trigger_a_notice() {
+        let release = json!({"ok": true, "hasUpdate": true, "latest": "0.1.74"});
+        assert_eq!(announcement(None, None, &release), Some("0.1.74"));
+        assert_eq!(announcement(Some("0.1.74"), None, &release), None);
+        assert_eq!(announcement(None, Some("0.1.74"), &release), None);
+        assert_eq!(announcement(None, Some("0.1.73"), &release), Some("0.1.74"));
+        assert_eq!(
+            announcement(None, None, &json!({"ok": false, "latest":"0.1.74"})),
+            None
+        );
+        assert_eq!(
+            announcement(
+                None,
+                None,
+                &json!({"ok":true, "hasUpdate":false, "latest":"0.1.74"})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn automatic_checks_respect_disabled_and_busy_states() {
+        assert!(!can_auto_check(
+            &json!({"autoCheck": false}),
+            UpdatePhase::Idle
+        ));
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::UpToDate,
+            UpdatePhase::Available,
+            UpdatePhase::Error,
+        ] {
+            assert!(can_auto_check(&json!({}), phase));
+        }
+        for phase in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading,
+            UpdatePhase::ReadyToRestart,
+        ] {
+            assert!(!can_auto_check(&json!({"autoCheck":true}), phase));
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_result_postpones_pending_poll_and_config_change_wakes_it() {
+        let (sender, mut receiver) = tokio::sync::watch::channel(FIRST_CHECK_DELAY);
+        sender.send_replace(next_check_delay(true));
+        let wait = wait_for_next_check(&mut receiver, Duration::ZERO);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut wait)
+            .await
+            .is_err());
+        sender.send_replace(Duration::ZERO);
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn installer_only_snapshot_survives_a_failed_recheck() {
+        let _guard = lock();
+        reset();
+        let release_url = "https://github.com/luyiheng1111/NTRbuddy/releases/latest";
+        let state = apply_check_result(&json!({
+            "ok":true, "hasUpdate":true, "latest":"0.1.74", "releaseUrl":release_url,
+            "canInstall":false, "checkedAt":100
+        }));
+        assert_eq!(state.phase, UpdatePhase::Available);
+        assert_eq!(state.release_url.as_deref(), Some(release_url));
+        assert!(!state.can_install);
+        begin_check();
+        let after = apply_check_result(&json!({"ok":false, "message":"网络错误"}));
+        assert_eq!(after.release_url, state.release_url);
+        assert_eq!(after.latest, state.latest);
+        assert!(after.checked_at > state.checked_at);
     }
 
     #[test]
@@ -798,12 +981,16 @@ mod tests {
     /// 事件 / 命令负载的字段契约（前端 `UpdateSnapshot` 按此解析）。
     #[test]
     fn snapshot_serializes_camel_case_contract() {
+        let _guard = lock();
+        reset();
         let value = serde_json::to_value(UpdateSnapshot::idle()).unwrap();
         assert_eq!(value["phase"], json!("idle"));
         assert_eq!(value["latest"], json!(null));
         assert_eq!(value["percent"], json!(null));
         assert_eq!(value["message"], json!(null));
         assert_eq!(value["checkedAt"], json!(null));
+        assert_eq!(value["canInstall"], json!(false));
+        assert_eq!(value["releaseUrl"], json!(null));
 
         let value = serde_json::to_value(mark_ready_to_restart("1.2.3")).unwrap();
         assert_eq!(value["phase"], json!("readyToRestart"));

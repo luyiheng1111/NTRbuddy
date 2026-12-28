@@ -34,28 +34,36 @@ function publish(next: UpdateSnapshot) {
   for (const listener of listeners) listener();
 }
 
-function start() {
+/** 只读本机状态，不会发起网络检查。迟到的快照不能覆盖更新的推送。 */
+export async function refreshUpdateState() {
+  const current = generation;
+  const before = snapshot;
+  try {
+    const state = await api.updateState();
+    if (current === generation && before === snapshot && state) publish(state);
+  } catch {
+    // 保留上次快照，等待后续推送。
+  }
+}
+
+async function start() {
   const current = ++generation;
-  void api
-    .updateState()
-    .then((state) => {
-      if (current === generation && state) publish(state);
-    })
-    .catch(() => {
-      // 拉取失败保持上一次快照：事件推送仍会覆盖它。
-    });
-  if (api.isWebui()) return;
-  void listen<UpdateSnapshot>("update-state", (event) => {
-    if (event.payload) publish(event.payload);
-  }).then((fn) => {
-    // StrictMode 下「挂载 → 卸载 → 再挂载」时 Promise 可能在清理之后才 resolve：
-    // 代际不符就立刻解绑，避免同一事件被两个监听器重复处理。
-    if (current !== generation) {
-      fn();
-      return;
+  if (!api.isWebui() && !api.isDemoMode()) {
+    try {
+      // 先订阅再取快照，避免启动或退出轻量模式时漏掉检查结果。
+      const stopListening = await listen<UpdateSnapshot>("update-state", (event) => {
+        if (current === generation && event.payload) publish(event.payload);
+      });
+      if (current !== generation) {
+        stopListening();
+        return;
+      }
+      unlisten = stopListening;
+    } catch {
+      // 事件通道暂时不可用时仍可读取本机快照。
     }
-    unlisten = fn;
-  });
+  }
+  if (current === generation) await refreshUpdateState();
 }
 
 function stop() {
@@ -66,7 +74,7 @@ function stop() {
 
 function subscribe(onStoreChange: () => void): () => void {
   listeners.add(onStoreChange);
-  if (listeners.size === 1) start();
+  if (listeners.size === 1) void start();
   return () => {
     listeners.delete(onStoreChange);
     if (listeners.size === 0) stop();

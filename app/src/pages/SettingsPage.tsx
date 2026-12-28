@@ -51,10 +51,9 @@ import type {
   RotateLog,
   RotateStatus,
   TravelConfig,
-  UpdateInfo,
 } from "@/lib/types";
 import { GITHUB_RELEASE_URL, GITHUB_REPOSITORY_URL, openReleaseUrl } from "@/lib/update";
-import { useUpdateState } from "@/lib/use-update-state";
+import { refreshUpdateState, useUpdateState } from "@/lib/use-update-state";
 import { cn } from "@/lib/utils";
 import { accountVariant, variantLabel, variantSupportsCheckin, variantSupportsTravel, variantUsesIntlCodebuddyIde } from "@/lib/variant";
 import { UpdateInstallDialog } from "@/components/update-install-dialog";
@@ -1386,13 +1385,17 @@ function UpdateCard() {
   const version = useAccountsStore((s) => s.status?.version);
   // 阶段与进度来自 Rust 更新服务（托盘同源）：下载完成时按钮换成「重启以完成升级」。
   const snapshot = useUpdateState();
-  const [info, setInfo] = useState<UpdateInfo | null>(null);
-  const [checking, setChecking] = useState(false);
+  const [manualCheck, setManualCheck] = useState(false);
   const [installOpen, setInstallOpen] = useState(false);
   const [restarting, setRestarting] = useState(false);
-  const [githubConfig, setGithubConfig] = useState<GithubConfig>({});
+  const [githubConfig, setGithubConfig] = useState<GithubConfig | null>(null);
   const [proxyUrl, setProxyUrl] = useState("");
-  const [proxySaving, setProxySaving] = useState(false);
+  const [saving, setSaving] = useState<"proxy" | "autoCheck" | null>(null);
+  const autoCheck = githubConfig?.autoCheck ?? true;
+  const checking = manualCheck || snapshot.phase === "checking";
+  const downloading = snapshot.phase === "downloading";
+  const ready = snapshot.phase === "readyToRestart";
+  const releaseUrl = snapshot.releaseUrl || GITHUB_RELEASE_URL;
 
   useEffect(() => {
     let cancelled = false;
@@ -1412,17 +1415,38 @@ function UpdateCard() {
   }, []);
 
   async function check() {
-    setChecking(true);
+    setManualCheck(true);
     try {
       const r = await api.checkUpdate(proxyUrl, true);
-      setInfo(r);
+      await refreshUpdateState();
       if (!r.ok) {
         toast.error("检查更新失败", { description: r.message || r.error });
       }
     } catch (e) {
       toast.error("检查更新失败", { description: api.asError(e) });
     } finally {
-      setChecking(false);
+      setManualCheck(false);
+    }
+  }
+
+  async function toggleAutoCheck(enabled: boolean) {
+    if (!githubConfig || saving) return;
+    setSaving("autoCheck");
+    try {
+      // 保留已保存的代理，输入框中未保存的编辑不随开关一起提交。
+      setGithubConfig(await api.saveGithubConfig({ ...githubConfig, autoCheck: enabled }));
+    } catch (e) {
+      toast.error("自动检查设置保存失败", { description: api.asError(e) });
+    } finally {
+      setSaving(null);
+    }
+  }
+
+  async function openRelease() {
+    try {
+      await openReleaseUrl(releaseUrl);
+    } catch (e) {
+      toast.error("无法打开 GitHub 下载页", { description: api.asError(e) });
     }
   }
 
@@ -1438,6 +1462,7 @@ function UpdateCard() {
   }
 
   async function saveProxy() {
+    if (!githubConfig || saving) return;
     const value = proxyUrl.trim();
     if (value) {
       try {
@@ -1451,7 +1476,7 @@ function UpdateCard() {
       }
     }
 
-    setProxySaving(true);
+    setSaving("proxy");
     try {
       const saved = await api.saveGithubConfig({ ...githubConfig, proxy: value });
       setGithubConfig(saved);
@@ -1460,7 +1485,7 @@ function UpdateCard() {
     } catch (e) {
       toast.error("保存代理失败", { description: api.asError(e) });
     } finally {
-      setProxySaving(false);
+      setSaving(null);
     }
   }
 
@@ -1470,9 +1495,42 @@ function UpdateCard() {
       title="自动更新"
     >
       <CardContent className="space-y-0 p-0">
-        <div className="border-b border-border/60 px-4 py-3 text-sm sm:px-5">
-          当前版本：<span className="font-mono">v{version || "?"}</span>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3 text-sm sm:px-5">
+          <div role="status">
+            <div>当前版本 <span className="font-mono">v{version || "?"}</span></div>
+            <div className="mt-1 text-xs text-muted-foreground">
+              {checking ? "正在检查更新…" : (
+                <>
+                  {snapshot.phase === "upToDate" && "已是最新版本 · "}
+                  {snapshot.checkedAt
+                    ? `上次检查 ${formatTime(snapshot.checkedAt * 1000)}`
+                    : snapshot.phase === "idle" && "尚未检查更新"}
+                </>
+              )}
+            </div>
+          </div>
+          <DemoAction>
+            <Button size="sm" variant="outline" onClick={check} disabled={checking || downloading || ready || !!saving}>
+              {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+              检查更新
+            </Button>
+          </DemoAction>
         </div>
+
+        <SettingsFieldRow
+          label="自动检查更新"
+          description="启动后检查一次，之后每 30 分钟检查。发现新版时提醒你，由你决定何时下载和安装。"
+          htmlFor="auto-check-update"
+          operational
+        >
+          <Switch
+            id="auto-check-update"
+            aria-label="自动检查更新"
+            checked={autoCheck}
+            disabled={!githubConfig || !!saving}
+            onCheckedChange={(enabled) => void toggleAutoCheck(enabled)}
+          />
+        </SettingsFieldRow>
 
         <div className="flex min-w-0 items-center justify-between gap-3 border-b border-border/60 bg-muted/25 px-4 py-3 text-sm sm:px-5">
           <div className="min-w-0 flex-1">
@@ -1483,7 +1541,7 @@ function UpdateCard() {
             variant="ghost"
             size="icon"
             title="打开 GitHub Release"
-            onClick={() => void openReleaseUrl(GITHUB_RELEASE_URL)}
+            onClick={() => void openRelease()}
           >
             <ExternalLink />
           </Button></DemoAction>
@@ -1491,7 +1549,7 @@ function UpdateCard() {
 
         <SettingsFieldRow
           label="更新代理地址"
-          description="仅用于 GitHub 更新检查和安装包下载；留空表示关闭显式代理。"
+          description="仅用于应用内检查和下载更新。留空表示使用默认网络设置。"
           htmlFor="update-proxy"
           className="bg-muted/25"
           operational
@@ -1500,6 +1558,7 @@ function UpdateCard() {
             id="update-proxy"
             className="w-full sm:w-80"
             value={proxyUrl}
+            disabled={!githubConfig || saving === "proxy"}
             onChange={(event) => setProxyUrl(event.target.value)}
             placeholder="例如 http://127.0.0.1:7897"
             spellCheck={false}
@@ -1508,55 +1567,46 @@ function UpdateCard() {
         </SettingsFieldRow>
 
         <div className="flex flex-wrap gap-2 border-b border-border/60 bg-muted/25 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" variant="outline" onClick={() => void saveProxy()} disabled={proxySaving}>
-            {proxySaving ? <Loader2 className="animate-spin" /> : <Save />}
+          <DemoAction><Button size="sm" variant="outline" onClick={() => void saveProxy()} disabled={!githubConfig || !!saving}>
+            {saving === "proxy" ? <Loader2 className="animate-spin" /> : <Save />}
             保存代理
           </Button></DemoAction>
         </div>
 
-        <div className="flex flex-wrap gap-2 border-b-0 border-border/60 px-4 py-3 sm:px-5">
-          <DemoAction><Button size="sm" variant="outline" onClick={check} disabled={checking}>
-            {checking ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            检查更新
-          </Button></DemoAction>
-        </div>
-
-        {info?.ok && (
-          <Alert variant="default" className={cn("!w-auto mx-4 my-4 sm:mx-5", info.hasUpdate && "border-primary/35 bg-primary/[0.06]")}>
-            {info.hasUpdate && <ArrowUpCircle className="text-primary" />}
-            <AlertDescription className="space-y-2">
-              <AlertTitle className={cn(info.hasUpdate && "text-primary")}>{info.hasUpdate ? "发现新版本" : "更新检查完成"}</AlertTitle>
-              <div className="text-sm">
-                {info.hasUpdate
-                  ? `发现新版本 v${info.latest}（当前 v${info.current}）`
-                  : `已是最新版本 v${info.current}`}
-                {info.releaseName && <span className="text-muted-foreground"> · {info.releaseName}</span>}
-              </div>
-              {info.hasUpdate && (
-                <DemoAction>
-                  {snapshot.phase === "readyToRestart" ? (
-                    <Button size="sm" onClick={() => void restartNow()} disabled={restarting}>
-                      {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                      {restarting ? "正在重启…" : "重启以完成升级"}
-                    </Button>
-                  ) : (
-                    <Button size="sm" onClick={() => setInstallOpen(true)}>
-                      <ArrowUpCircle />
-                      立即升级
-                    </Button>
-                  )}
-                </DemoAction>
-              )}
-              {info.releaseUrl && (
-                <DemoAction><Button
-                  variant="link"
-                  size="sm"
-                  className="h-auto p-0"
-                  onClick={() => void openReleaseUrl(info.releaseUrl)}
-                >
-                  打开 GitHub Release
-                </Button></DemoAction>
-              )}
+        {snapshot.phase === "error" && (
+          <Alert variant="destructive" className="!w-auto mx-4 my-4 sm:mx-5">
+            <AlertTitle>{snapshot.latest ? "更新失败" : "检查更新失败"}</AlertTitle>
+            <AlertDescription className="break-words">
+              {snapshot.message}
+              {!snapshot.latest && autoCheck && <span>将在 5 分钟后自动重试。</span>}
+            </AlertDescription>
+          </Alert>
+        )}
+        {snapshot.latest && (
+          <Alert className="!w-auto mx-4 my-4 border-primary/35 bg-primary/[0.06] sm:mx-5">
+            <ArrowUpCircle className="text-primary" />
+            <AlertTitle className="text-primary">
+              {ready ? "更新已就绪" : downloading ? "正在下载" : "发现新版本"} v{snapshot.latest}
+            </AlertTitle>
+            <AlertDescription className="mt-1">
+              <DemoAction>
+                {ready ? (
+                  <Button size="sm" onClick={() => void restartNow()} disabled={restarting}>
+                    {restarting ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                    {restarting ? "正在重启…" : "重启以完成升级"}
+                  </Button>
+                ) : snapshot.canInstall ? (
+                  <Button size="sm" onClick={() => setInstallOpen(true)} disabled={checking}>
+                    <ArrowUpCircle />
+                    {downloading ? "查看下载进度" : "查看升级选项"}
+                  </Button>
+                ) : (
+                  <Button size="sm" onClick={() => void openRelease()}>
+                    <ExternalLink />
+                    打开 GitHub 下载页
+                  </Button>
+                )}
+              </DemoAction>
             </AlertDescription>
           </Alert>
         )}

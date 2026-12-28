@@ -17,7 +17,6 @@ WorkBuddy、CodeBuddy IDE、CodeBuddy CLI 与 VS Code CodeBuddy 插件账号切�
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
 | macOS Apple Silicon（M 系列，arm64） | `NTRbuddy_<版本>_aarch64.dmg` | 打开 DMG，将 `NTRbuddy.app` 拖入「应用程序」 |
-| macOS Intel（x86_64） | `NTRbuddy_<版本>_x86_64.dmg` | 打开 DMG，将 `NTRbuddy.app` 拖入「应用程序」 |
 | Windows x64 | `NTRbuddy_<版本>_x64-setup.exe` | 运行安装程序并按提示完成安装 |
 
 macOS 首次启动若提示无法验证开发者，先在 Finder 中按住 Control 点击应用并选择「打开」，或前往「系统设置 → 隐私与安全性」选择「仍要打开」。仅当安装包来自上述官方 Releases、且系统仍提示「已损坏」时，再执行：
@@ -42,12 +41,12 @@ xattr -rd com.apple.quarantine "/Applications/NTRbuddy.app"
 | 积分统计 | 汇总官方请求用量：总览、近 30 天趋势、模型分类、账号消耗与请求明细 |
 | Token 统计 | 按来源查看 Token 总览与趋势，含构成占比、活跃热力图、项目/模型 Top 10 与会话排行 |
 | CodeBuddy CLI | 与 WorkBuddy 复用同一账号库，默认账号独立，切换后新启动的 CLI 会话使用新账号 |
-| CodeBuddy IDE | 支持切换 CodeBuddy IDE 桌面客户端账号，并可在弹窗中勾选复制会话，与 CodeBuddy CLI 相互独立 |
+| WorkBuddy Code（原 CodeBuddy IDE） | 可在 IDE 切号弹窗复制旧版和 5.x 原生会话，或同步已关联的会话。CLI 和 WorkBuddy 桌面端独立管理 |
 | VS Code CodeBuddy 插件 | 支持切换 VS Code 内的 CodeBuddy 插件账号；VS Code 运行时可自动关闭并在写入后重新打开 |
 | JetBrains IDE 插件 | 支持切换 IntelliJ IDEA / PyCharm 内的 CodeBuddy 插件账号，一次切换写入所有装了插件的 IDE；IDE 运行时可自动关闭并在写入后重新打开 |
 | 插件会话复制 | 切换插件账号时，可把当前插件账号的会话复制给目标账号（加法，源账号不变） |
 | 自动轮换 | 支持仅临期优先，或在没有临期积分时优先使用指定账号的月度额度。有 CLI 会话运行时暂停切换 |
-| 自动更新 | 从 GitHub Releases 检查新版本，整包更新经签名校验 |
+| 自动检查更新 | 默认检查 GitHub 正式版，通过侧栏、设置页和托盘查看更新 |
 | 会话悬浮窗 | 桌面版内置 Agent Companion 悬浮栏，在桌面集中显示 Codex / WorkBuddy / CodeBuddy / Codeg 会话的运行中 / 待确认 / 已完成状态；悬停查看详情，支持跳转时点击回到原会话，托盘可临时隐藏 |
 | 权限检测 | macOS 授权引导（App 管理 / 完全磁盘访问拖拽授权 + 自动检测） |
 
@@ -94,7 +93,15 @@ xattr -rd com.apple.quarantine "/Applications/NTRbuddy.app"
 5. **管理关联会话**：侧栏「关联会话」按客户端查看同一会话在各账号中的副本状态，把新增内容增量同步到目标账号、处理内容分歧；「新增关联会话」可把会话复制到新账号并建立关联
 6. **开关各端入口**：设置 →「支持工具」可按客户端逐个开启 / 关闭入口；关闭后该端在账号页隐藏、不再轮询状态，不影响账号库。JetBrains 端默认关闭
 7. 在「设置 → CodeBuddy CLI 自动轮换」展开「启用自动轮换」，选择轮换策略并开启开关
-8. **更新**：应用会自动检查公开 GitHub Releases；发现新版本后可在左下角直接升级，也可从设置页打开 Release 页面手动下载
+8. 在「设置 → 自动更新」查看上次检查时间、手动检查更新或关闭自动检查。
+
+### 自动检查更新
+
+桌面版默认在启动约 5 秒后检查一次 GitHub 正式版，之后每 30 分钟检查一次，连接失败时约 5 分钟后重试。手动检查会重新计时。关闭「自动检查更新」后，仍可点击「检查更新」。
+
+发现新版本时，前台窗口会显示「查看更新」提醒，后台运行时会尝试发送系统通知。错过提醒可以点击左下角的「新版」按钮，或从托盘和设置页查看。
+
+点击「打开 GitHub 下载页」后，按系统选择 Windows x64 安装程序或 Apple Silicon 磁盘映像。只有发布方提供与当前平台和目标版本匹配的签名更新包时，才会出现应用内下载选项。应用会校验下载包的签名，等你确认重启后再安装。
 
 ### CodeBuddy CLI 自动轮换
 
@@ -117,6 +124,10 @@ xattr -rd com.apple.quarantine "/Applications/NTRbuddy.app"
 ![账号管理页面（账号信息已脱敏）](docs/images/accounts-overview.png)
 
 ### 关联会话
+
+WorkBuddy Code 在 NTRbuddy 中沿用「CodeBuddy IDE」入口。在当前账号下打开切号弹窗，进入「复制会话」即可查看 5.x 原生和旧版的可复制条数。打开复制开关后，原生对话旁会显示「5.x 原生」。只查看列表时可以直接取消，无需确认切换。
+
+Windows 默认在 `%USERPROFILE%\.codebuddy` 读取 `codebuddy.db` 和 `projects`，macOS 默认使用 `~/.codebuddy`。有自定义目录时，确保 NTRbuddy 和 WorkBuddy Code 使用相同的 `CODEBUDDY_CONFIG_DIR`。只会列出当前登录账号的未删除会话中能确认本地正文的记录。若没有找到正文，先核对弹窗提示中的目录和登录账号，保留原始数据库和项目文件。
 
 复制到其他账号的会话会自动建立关联：按客户端（WorkBuddy / CodeBuddy IDE / CodeBuddy 插件）集中展示同一会话在各账号中的副本状态，可把来源账号的新增内容增量同步到目标账号；出现内容分歧时选择要保留的一份，也可把会话复制到新账号并建立关联。
 

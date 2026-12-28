@@ -1,4 +1,4 @@
-//! CodeBuddy 5.x（CodeBuddy Code / Agents）原生对话迁移。
+//! WorkBuddy Code（原 CodeBuddy IDE）5.x 原生对话迁移。
 //!
 //! 5.x 对话不在旧 IDE 扩展的 `history/<workspaceHash>` 树中，而在
 //! `~/.codebuddy/codebuddy.db` 与 `projects/<workspace>/<sessionId>.jsonl`。
@@ -20,6 +20,12 @@ use crate::modules::{account, codebuddy_cli, config::{backup_dir, utc_iso}, sess
 const DB_NAME: &str = "codebuddy.db";
 const DB_BACKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DB_BACKUP_PAGES_PER_STEP: i32 = 128;
+
+mod history;
+use history::{ide_path, HistoryLocator};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,13 +50,13 @@ impl ConversationMeta {
 
 fn codebuddy_home() -> Option<PathBuf> {
     std::env::var_os("CODEBUDDY_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|p| p.join(".codebuddy")))
 }
 
 fn project_id(workspace: &str) -> String {
-    let normalized = workspace.replace(['/', '\\', ':'], "-")
+    let normalized = ide_path(workspace).replace(['/', '\\', ':'], "-")
         .trim_matches('-').split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
     if normalized.len() <= 255 { return normalized; }
     let mut prefix = String::new();
@@ -82,57 +88,130 @@ fn safe_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn project_dir(home: &Path, workspace: &str) -> Result<PathBuf, String> {
-    let canonical = fs::canonicalize(workspace).unwrap_or_else(|_| PathBuf::from(workspace));
-    let name = project_id(&canonical.to_string_lossy());
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-        return Err("CodeBuddy 工作区路径无效".into());
-    }
-    Ok(home.join("projects").join(name))
-}
-
 /// 列出当前 IDE 登录账号名下的 CodeBuddy 5.x 对话。
 pub fn list_sessions(uid: &str) -> Value {
-    let Some(home) = codebuddy_home() else { return empty_list(Some(uid), None); };
-    let path = home.join(DB_NAME);
-    if !path.is_file() { return empty_list(Some(uid), Some(&home)); }
-    let Ok(conn) = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return empty_list(Some(uid), Some(&home));
+    let Some(home) = codebuddy_home() else {
+        return json!({"sourceUid":uid, "dataRoot":null, "sessions":[], "notice":"无法定位 5.x 原生会话目录"});
     };
-    let mut sessions = Vec::new();
-    let columns = table_columns(&conn).unwrap_or_default();
+    list_sessions_in(&home, uid).unwrap_or_else(|reason| {
+        json!({"sourceUid":uid, "dataRoot":home.to_string_lossy(), "sessions":[], "notice":reason})
+    })
+}
+
+fn list_sessions_in(home: &Path, uid: &str) -> Result<Value, String> {
+    let path = home.join(DB_NAME);
+    if matches!(path.try_exists(), Ok(false)) {
+        return Err(
+            "没有找到 5.x 原生会话数据库 codebuddy.db，请检查 WorkBuddy Code 的数据目录。".into(),
+        );
+    }
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("无法打开 5.x 原生会话数据库，{e}"))?;
+    read_sessions(&conn, home, uid)
+}
+
+fn read_sessions(conn: &Connection, home: &Path, uid: &str) -> Result<Value, String> {
+    let columns = table_columns(conn)?;
+    for name in [
+        "id",
+        "user_id",
+        "workspace",
+        "title",
+        "last_message_at",
+        "deleted_at",
+    ] {
+        if !columns.iter().any(|c| c == name) {
+            return Err(format!(
+                "5.x 原生会话数据库结构不兼容，conversations 表缺少 {name} 字段。"
+            ));
+        }
+    }
     let title_expr = if columns.iter().any(|column| column == "custom_title") {
         "COALESCE(NULLIF(TRIM(custom_title), ''), title)"
     } else {
         "title"
     };
-    let sql = format!("SELECT id, workspace, {title_expr}, last_message_at, type FROM conversations WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY last_message_at DESC");
-    if let Ok(mut query) = conn.prepare(&sql) {
-        if let Ok(rows) = query.query_map([uid], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?, row.get::<_, String>(4)?))
-        }) {
-            for row in rows.flatten() {
-                let (id, workspace, title, updated_at, kind) = row;
-                if !safe_session_id(&id) { continue; }
-                let Ok(dir) = project_dir(&home, &workspace) else { continue; };
-                let has_history = dir.join(format!("{id}.jsonl")).is_file();
-                sessions.push(json!({
-                    "id": id,
-                    "workspace": workspace,
-                    "title": if title.trim().is_empty() { "(无标题)" } else { &title },
-                    "updatedAt": updated_at,
-                    "type": kind,
-                    "hasHistory": has_history,
-                }));
-            }
+    let has = |name: &str| columns.iter().any(|c| c == name);
+    let kind_expr = if has("type") {
+        "COALESCE(type, '')"
+    } else {
+        "''"
+    };
+    // 5.1 indexes both empty, never-used workspaces and 4.x history awaiting
+    // conversion. Neither should produce a missing-transcript warning. A real
+    // nonempty JSONL always wins, even before the IDE generates a title.
+    let draft = if has("status") && has("created_at") {
+        "status = 'Pending' AND created_at = last_message_at"
+    } else {
+        "0"
+    };
+    let legacy = if has("runtime_provider") {
+        "runtime_provider = 'codebuddy-ide-4'"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT id, workspace, {title_expr}, last_message_at, {kind_expr}, \
+        COALESCE(({draft}), 0), COALESCE(({legacy}), 0) \
+        FROM conversations WHERE user_id = ?1 AND deleted_at IS NULL ORDER BY last_message_at DESC"
+    );
+    let db_error = |e| format!("读取 5.x 原生会话索引失败，{e}");
+    let mut query = conn.prepare(&sql).map_err(db_error)?;
+    let mut rows = query.query([uid]).map_err(db_error)?;
+    let mut sessions = Vec::new();
+    let mut locator = HistoryLocator::new(home);
+    let mut skipped = 0;
+    let mut issue = None;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let (Ok(id), Ok(workspace), Ok(title), Ok(updated_at), Ok(kind)) = (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+            row.get::<_, i64>(3),
+            row.get::<_, String>(4),
+        ) else {
+            skipped += 1;
+            issue.get_or_insert_with(|| "会话索引字段格式异常".to_string());
+            continue;
+        };
+        if !safe_session_id(&id) {
+            skipped += 1;
+            issue.get_or_insert_with(|| "会话 ID 格式异常".to_string());
+            continue;
         }
+        let empty_draft = title.trim().is_empty() && row.get::<_, bool>(5).map_err(db_error)?;
+        let legacy_stub = row.get::<_, bool>(6).map_err(db_error)?;
+        let has_history = match locator.find(&workspace, &id) {
+            Ok(Some(_)) => true,
+            Ok(None) if empty_draft || legacy_stub => continue,
+            Ok(None) => false,
+            Err(reason) => {
+                issue.get_or_insert(reason);
+                false
+            }
+        };
+        if !has_history {
+            skipped += 1;
+        }
+        sessions.push(json!({
+            "id": id, "workspace": workspace, "updatedAt": updated_at, "type": kind,
+            "title": if title.trim().is_empty() { "(无标题)" } else { &title },
+            "hasHistory": has_history,
+        }));
     }
-    json!({ "sourceUid": uid, "sessions": sessions, "dataRoot": home.to_string_lossy() })
-}
-
-fn empty_list(uid: Option<&str>, home: Option<&Path>) -> Value {
-    json!({ "sourceUid": uid, "sessions": [], "dataRoot": home.map(|p| p.to_string_lossy()) })
+    let notice = if skipped > 0 {
+        let reason = issue
+            .as_deref()
+            .unwrap_or("未在 projects 下找到可用的本地正文");
+        Some(format!("有 {skipped} 条 5.x 原生会话无法复制。{reason}。"))
+    } else if sessions.is_empty() {
+        Some("当前 IDE 账号下未找到有本地正文的 5.x 原生会话，请核对 WorkBuddy Code 登录账号和数据目录。".into())
+    } else {
+        None
+    };
+    Ok(
+        json!({ "sourceUid": uid, "sessions": sessions, "dataRoot": home.to_string_lossy(), "notice":notice }),
+    )
 }
 
 /// 克隆选中的 5.x 对话给目标账号。应在 IDE 关闭后调用。
@@ -196,9 +275,10 @@ pub fn copy_sessions(source_uid: &str, target_uid: &str, items: &[NativeCopyItem
     let mut tx = conn.transaction().map_err(|e| format!("开始对话迁移事务失败：{e}"))?;
     let mut copied = Vec::new();
     let mut errors = Vec::new();
+    let mut locator = HistoryLocator::new(&home);
     for item in &copy_items {
         let mut savepoint = tx.savepoint().map_err(|e| format!("创建单条对话迁移事务失败：{e}"))?;
-        match copy_one(&savepoint, &home, source_uid, target_uid, item, &columns) {
+        match copy_one(&savepoint, &mut locator, source_uid, target_uid, item, &columns) {
             Ok(entry) => match savepoint.commit() {
                 Ok(()) => copied.push(entry),
                 Err(error) => errors.push(json!({"conversationId": item.conversation_id, "error": format!("提交单条对话迁移失败：{error}")})),
@@ -219,7 +299,7 @@ fn table_columns(conn: &Connection) -> Result<Vec<String>, String> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取对话数据库结构失败：{e}"))
 }
 
-fn copy_one(tx: &Connection, home: &Path, source_uid: &str, target_uid: &str,
+fn copy_one(tx: &Connection, locator: &mut HistoryLocator, source_uid: &str, target_uid: &str,
             item: &NativeCopyItem, columns: &[String]) -> Result<Value, String> {
     let id = item.conversation_id.trim();
     if !safe_session_id(id) { return Err("会话 ID 格式非法".into()); }
@@ -236,14 +316,7 @@ fn copy_one(tx: &Connection, home: &Path, source_uid: &str, target_uid: &str,
     };
     let workspace = get_text("workspace")?;
     let title = get_text("title")?;
-    let old_project = project_dir(home, &workspace)?;
-    let projects_root = fs::canonicalize(home.join("projects"))
-        .map_err(|e| format!("CodeBuddy 项目存储目录不可用：{e}"))?;
-    let old_project = fs::canonicalize(&old_project)
-        .map_err(|e| format!("CodeBuddy 原工程会话目录不可用：{e}"))?;
-    if !old_project.starts_with(&projects_root) {
-        return Err("CodeBuddy 原工程目录越出本地会话存储，拒绝迁移".into());
-    }
+    let old_project = locator.require(&workspace, id)?;
     let old_jsonl = old_project.join(format!("{id}.jsonl"));
     let jsonl_metadata = fs::symlink_metadata(&old_jsonl).map_err(|_| "源对话 JSONL 文件不存在".to_string())?;
     if !jsonl_metadata.file_type().is_file() { return Err("源对话 JSONL 不是普通文件，拒绝迁移".into()); }
@@ -367,7 +440,14 @@ fn relocate_string(value: &str, old_id: &str, new_id: &str, old_sidecar_dir: &Pa
     let is_persisted_output = relocated.starts_with("<persisted-output>\n")
         || (relocated.starts_with("Error: result ") && relocated.contains("Output has been saved to "));
     if is_persisted_output {
-        relocated = relocated.replace(&old_sidecar_dir.to_string_lossy().to_string(), &new_sidecar_dir.to_string_lossy().to_string());
+        let old_path = old_sidecar_dir.to_string_lossy();
+        let new_path = new_sidecar_dir.to_string_lossy();
+        let old = ide_path(&old_path);
+        let new = ide_path(&new_path);
+        relocated = relocated.replace(old_path.as_ref(), new.as_ref());
+        if old != old_path {
+            relocated = relocated.replace(old.as_ref(), new.as_ref());
+        }
     }
     if relocated == old_id { new_id.to_string() } else { relocated }
 }
@@ -523,12 +603,13 @@ pub fn linked_group_detail(variant: WbVariant, group_id: &str) -> Result<Value, 
 
 fn linked_group_payload(home: &Path, conn: &Connection, paths: &SessionPaths, group: &LinkGroup, variant: WbVariant, accounts: &[Value], include_detail: bool) -> Value {
     let mut members = Vec::new();
+    let mut locator = HistoryLocator::new(home);
     for member in &group.members {
         let meta = conversation_meta_with_conn(conn, &member.uid, &member.session_id).unwrap_or_default();
         let title = meta.display_title().to_string();
         let has_custom_title = meta.custom_title.as_deref().is_some_and(|value| !value.trim().is_empty());
         let content = if include_detail {
-            native_content_with_conn(conn, home, &member.uid, &member.session_id)
+            native_content_with_conn(conn, &mut locator, &member.uid, &member.session_id)
         } else {
             ContentState::Unavailable("列表摘要延迟检查会话正文".into())
         };
@@ -629,21 +710,22 @@ fn conversation_meta_with_conn(conn: &Connection, uid: &str, id: &str) -> Result
     ).map_err(|_| "找不到该账号下的 CodeBuddy 5.x 对话".to_string())
 }
 
-fn native_content(home: &Path, uid: &str, id: &str) -> ContentState {
+fn native_content(home: &Path, locator: &mut HistoryLocator, uid: &str, id: &str) -> ContentState {
     let conn = match Connection::open_with_flags(home.join(DB_NAME), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(conn) => conn,
         Err(error) => return ContentState::Unavailable(format!("读取 CodeBuddy 对话目录失败：{error}")),
     };
-    native_content_with_conn(&conn, home, uid, id)
+    native_content_with_conn(&conn, locator, uid, id)
 }
 
-fn native_content_with_conn(conn: &Connection, home: &Path, uid: &str, id: &str) -> ContentState {
+fn native_content_with_conn(conn: &Connection, locator: &mut HistoryLocator, uid: &str, id: &str) -> ContentState {
     let meta = match conversation_meta_with_conn(conn, uid, id) {
         Ok(value) => value,
         Err(reason) => return ContentState::Unavailable(reason),
     };
-    let project = match project_dir(home, &meta.workspace) {
-        Ok(value) => value,
+    let project = match locator.find(&meta.workspace, id) {
+        Ok(Some(value)) => value,
+        Ok(None) => return ContentState::Missing,
         Err(reason) => return ContentState::Unavailable(reason),
     };
     let path = project.join(format!("{id}.jsonl"));
@@ -716,12 +798,14 @@ pub fn register_copied_links(variant: WbVariant, report: &Value) -> Vec<Value> {
     let (target_account_id, _) = account_meta_for_uid(&paths, target_uid);
     let copied = report.get("copied").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut errors = Vec::new();
+    let mut locator = HistoryLocator::new(&home);
     for item in copied {
         let (Some(old_id), Some(new_id)) = (
             item.get("conversationId").and_then(Value::as_str),
             item.get("newConversationId").and_then(Value::as_str),
         ) else { errors.push(json!({"error":"复制结果缺少会话 ID"})); continue; };
-        let (source, target) = (native_content(&home, source_uid, old_id), native_content(&home, target_uid, new_id));
+        let source = native_content(&home, &mut locator, source_uid, old_id);
+        let target = native_content(&home, &mut locator, target_uid, new_id);
         let (ContentState::Ready(source), ContentState::Ready(target)) = (source, target) else {
             errors.push(json!({"conversationId":old_id,"error":"复制已完成，但内容无法验证，未建立关联"})); continue;
         };
@@ -805,6 +889,7 @@ pub fn links_preview(source_uid: &str, target_acc: &Value, variant: WbVariant) -
     let store = match session_link::load_store(&paths) { StoreState::Ready(s)=>s, StoreState::Missing=>return Ok(json!({"supported":true,"storeStatus":"missing","sourceUid":source_uid,"targetUid":target_uid,"groups":[]})), StoreState::Unavailable(e)=>return Ok(json!({"supported":true,"storeStatus":"unavailable","storeError":e,"sourceUid":source_uid,"targetUid":target_uid,"groups":[]})) };
     let mut groups = Vec::new();
     let mut warnings = Vec::new();
+    let mut locator = HistoryLocator::new(&home);
     for group in store.groups.iter().filter(|g|g.variant==variant) {
         let (Some(source),Some(target))=(session_link::active_member_for(group,source_uid),session_link::active_member_for(group,&target_uid)) else {continue;};
         let source_meta=conversation_meta(&home,source_uid,&source.session_id)?;
@@ -835,8 +920,8 @@ pub fn links_preview(source_uid: &str, target_acc: &Value, variant: WbVariant) -
                 "「{source_title}」的最近消息时间显示，当前来源「{source_name}」不是组内最新副本；「{newest_name}」更新更晚。切换只会以当前账号为来源，不会自动取用其他账号的内容。若要带上组内最新进度，请先在关联会话详情中从「{newest_name}」同步。"
             ));
         }
-        let source_content=native_content(&home,source_uid,&source.session_id);
-        let target_content=native_content(&home,&target_uid,&target.session_id);
+        let source_content=native_content(&home,&mut locator,source_uid,&source.session_id);
+        let target_content=native_content(&home,&mut locator,&target_uid,&target.session_id);
         let baseline=session_link::load_pair_baseline(&paths,group,&source.member_id,&target.member_id);
         let decision=native_sync_decision(&source_content,&target_content,&baseline,&source_meta,&target_meta);
         let modes=decision.verdict.available_modes().into_iter().filter(|mode|*mode==SyncMode::FastForward).map(|m|m.as_str()).collect::<Vec<_>>();
@@ -863,6 +948,7 @@ pub fn sync_selected(source_uid: &str, target_acc: &Value, selections: &[SyncSel
     let paths=link_paths();
     let store=match session_link::load_store(&paths){StoreState::Ready(s)=>s,StoreState::Missing=>return Err("5.x 对话关联记录不存在".into()),StoreState::Unavailable(e)=>return Err(e)};
     let mut synced:Vec<Value>=Vec::new();let skipped:Vec<Value>=Vec::new();let mut errors:Vec<Value>=Vec::new();
+    let mut locator = HistoryLocator::new(&home);
     for selection in selections {
         let result=(||->Result<Value,String>{
             if selection.mode!=SyncMode::FastForward{return Err("5.x 原生关联目前只允许安全快进；冲突时不会覆盖".into());}
@@ -873,8 +959,8 @@ pub fn sync_selected(source_uid: &str, target_acc: &Value, selections: &[SyncSel
             let target=session_link::active_member_for(group,&target_uid).ok_or("目标账号没有有效关联成员")?;
             let source_meta=conversation_meta(&home,source_uid,&source.session_id)?;
             let target_meta=conversation_meta(&home,&target_uid,&target.session_id)?;
-            let source_content=native_content(&home,source_uid,&source.session_id);
-            let target_content=native_content(&home,&target_uid,&target.session_id);
+            let source_content=native_content(&home,&mut locator,source_uid,&source.session_id);
+            let target_content=native_content(&home,&mut locator,&target_uid,&target.session_id);
             let baseline=session_link::load_pair_baseline(&paths,group,&source.member_id,&target.member_id);
             let decision=native_sync_decision(&source_content,&target_content,&baseline,&source_meta,&target_meta);
             let live=preview_binding(group,source,target,&source_content,&target_content,&baseline,decision.verdict,&source_meta,&target_meta);
@@ -896,11 +982,11 @@ fn sync_one(home:&Path,paths:&SessionPaths,group:&LinkGroup,source:&LinkMember,t
     let target_meta=conversation_meta(home,&target.uid,&target.session_id)?;
     if &source_meta!=expected_source_meta || &target_meta!=expected_target_meta{return Err("会话标题或目录在同步期间发生变化，请重新检查".into());}
     if source_meta.workspace!=target_meta.workspace{return Err("关联副本所属工程不同，拒绝同步".into());}
-    let workspace=source_meta.workspace.clone();
-    let project=project_dir(home,&workspace)?;
-    let projects=fs::canonicalize(home.join("projects")).map_err(|e|format!("工程目录不可用：{e}"))?;
-    let project=fs::canonicalize(project).map_err(|e|format!("工程会话目录不可用：{e}"))?;
-    if !project.starts_with(&projects){return Err("工程目录越出 CodeBuddy 会话存储，拒绝同步".into());}
+    let mut locator = HistoryLocator::new(home);
+    let project = locator.require(&source_meta.workspace, &source.session_id)?;
+    if locator.require(&target_meta.workspace, &target.session_id)? != project {
+        return Err("两个关联副本位于不同的原生会话目录，拒绝同步".into());
+    }
     let source_file=project.join(format!("{}.jsonl",source.session_id));
     let target_file=project.join(format!("{}.jsonl",target.session_id));
     let source_sidecar=project.join(&source.session_id);let target_sidecar=project.join(&target.session_id);

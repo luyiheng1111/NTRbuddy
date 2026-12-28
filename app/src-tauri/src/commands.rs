@@ -1249,6 +1249,7 @@ pub fn get_github_config() -> Value {
 #[tauri::command]
 pub fn save_github_config(config: Value) -> Result<Value, String> {
     update::save_github_config(&config).map_err(|e| e.to_string())?;
+    crate::update_service::config_changed();
     Ok(update::load_github_config())
 }
 

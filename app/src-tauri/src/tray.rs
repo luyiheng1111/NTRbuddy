@@ -59,6 +59,12 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
             "open-github" => open_github(app),
             "checkin-all" => start_checkin_all(app),
             "check-update" => start_update_check(app),
+            "open-update-release" => {
+                let url = crate::update_service::snapshot()
+                    .release_url
+                    .unwrap_or_else(crate::update_service::release_url);
+                let _ = app.opener().open_url(url, None::<&str>);
+            }
             "update-now" => start_update_download(app),
             "update-restart" => start_update_restart(app),
             "lightweight-mode" => toggle_lightweight(app),
@@ -556,11 +562,13 @@ pub(crate) fn refresh_tray_menu<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// 托盘更新入口的三种动作（菜单项 id 即对外契约）。
+/// 托盘更新入口的动作（菜单项 id 即对外契约）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UpdateMenuAction {
     /// 检查更新。
     Check,
+    /// 发布版仅提供普通安装包，打开浏览器。
+    OpenRelease,
     /// 下载 / 重试下载。
     Download,
     /// 安装并重启。
@@ -571,6 +579,7 @@ impl UpdateMenuAction {
     fn id(self) -> &'static str {
         match self {
             Self::Check => "check-update",
+            Self::OpenRelease => "open-update-release",
             Self::Download => "update-now",
             Self::Restart => "update-restart",
         }
@@ -587,6 +596,14 @@ fn update_menu_spec(snapshot: &UpdateSnapshot) -> (UpdateMenuAction, String, boo
             (UpdateMenuAction::Check, "检查更新".to_string(), true)
         }
         UpdatePhase::Checking => (UpdateMenuAction::Check, "正在检查…".to_string(), false),
+        UpdatePhase::Available if !snapshot.can_install => (
+            UpdateMenuAction::OpenRelease,
+            match snapshot.latest.as_deref() {
+                Some(latest) => format!("查看 v{latest} 更新"),
+                None => "查看新版本".to_string(),
+            },
+            true,
+        ),
         UpdatePhase::Available => (
             UpdateMenuAction::Download,
             match snapshot.latest.as_deref() {
@@ -1231,6 +1248,8 @@ mod tests {
             |phase: UpdatePhase, latest: Option<&str>, percent: Option<u8>| UpdateSnapshot {
                 phase,
                 latest: latest.map(str::to_string),
+                release_url: None,
+                can_install: latest.is_some(),
                 percent,
                 message: None,
                 checked_at: None,
@@ -1249,6 +1268,12 @@ mod tests {
             (UpdateMenuAction::Check, "正在检查…".to_string(), false),
             "检查中不可重复点击"
         );
+        let mut installer_only = snapshot(UpdatePhase::Available, Some("0.1.74"), None);
+        installer_only.can_install = false;
+        let (action, label, enabled) = update_menu_spec(&installer_only);
+        assert_eq!(action.id(), "open-update-release");
+        assert_eq!(label, "查看 v0.1.74 更新");
+        assert!(enabled);
         assert_eq!(
             update_menu_spec(&snapshot(UpdatePhase::Available, Some("0.1.48"), None)),
             (

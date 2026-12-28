@@ -73,6 +73,7 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
   const intl = variantUsesIntlCodebuddyIde(variant);
   const [sessions, setSessions] = useState<VscodeSession[]>([]);
   const [nativeSessions, setNativeSessions] = useState<VscodeSession[]>([]);
+  const [nativeNotice, setNativeNotice] = useState("");
   const [sourceUid, setSourceUid] = useState<string | null>(null);
   /** IDE 数据根目录：`null` = 未找到（与「有目录但无会话」区分）；`undefined` = 后端未返回该字段。 */
   const [dataRoot, setDataRoot] = useState<string | null | undefined>(undefined);
@@ -94,12 +95,15 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
 
   // 打开时加载「当前 IDE 账号」可复制的会话。
   useEffect(() => {
-    if (!open || !account) return;
+    if (!open || !account?.id) return;
+    let cancelled = false;
     setCopyEnabled(false);
     setSelected(new Set());
     setCollapsed(new Set());
     setSessions([]);
     setNativeSessions([]);
+    setNativeNotice("");
+    setSourceUid(null);
     setDataRoot(undefined);
     setError("");
     setLoadingSessions(true);
@@ -107,17 +111,25 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
     const fetchNative = intl ? api.listCodebuddyIntlNativeSessions : api.listCodebuddyNativeSessions;
     Promise.allSettled([fetchSessions(), fetchNative()])
       .then(([legacyResult, nativeResult]) => {
-        if (legacyResult.status === "fulfilled") {
-          setSessions(legacyResult.value.sessions);
-          setSourceUid(legacyResult.value.sourceUid);
-          setDataRoot(legacyResult.value.dataRoot);
-        } else {
-          setSessions([]);
-          setSourceUid(null);
-          setDataRoot(undefined);
+        if (cancelled) return;
+        const legacy = legacyResult.status === "fulfilled" ? legacyResult.value : null;
+        const native = nativeResult.status === "fulfilled" ? nativeResult.value : null;
+        if (legacy?.sourceUid && native?.sourceUid && legacy.sourceUid !== native.sourceUid) {
+          setNativeNotice("读取期间 IDE 登录账号发生变化，请重新打开切换窗口。");
+          return;
         }
-        setNativeSessions(nativeResult.status === "fulfilled"
-          ? nativeResult.value.sessions.filter((session) => session.hasHistory).map((session) => ({
+        setSessions(legacy?.sessions ?? []);
+        setSourceUid(native?.sourceUid ?? legacy?.sourceUid ?? null);
+        setDataRoot(native?.dataRoot ?? legacy?.dataRoot);
+        if (!native) {
+          setNativeNotice("5.x 原生会话读取失败，请重新打开切换窗口。");
+        } else if (!native.sourceUid && legacy?.sourceUid) {
+          setNativeNotice("读取 5.x 原生会话时无法确认登录账号，请核对 WorkBuddy Code 的登录状态。");
+        } else if (native.notice) {
+          setNativeNotice([native.notice, native.dataRoot].filter(Boolean).join(" "));
+        }
+        setNativeSessions(native?.sourceUid
+          ? native.sessions.filter((session) => session.hasHistory).map((session) => ({
               id: `native:${session.id}`,
               workspaceHash: `native:${session.workspace}`,
               workspaceLabel: (() => { const parts = session.workspace.split(/[\\/]/).filter(Boolean); return parts[parts.length - 1] || session.workspace; })(),
@@ -130,8 +142,9 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
             }))
           : []);
       })
-      .finally(() => setLoadingSessions(false));
-  }, [open, account, intl]);
+      .finally(() => { if (!cancelled) setLoadingSessions(false); });
+    return () => { cancelled = true; };
+  }, [open, account?.id, intl]);
 
   const allSessions = useMemo(() => [...sessions, ...nativeSessions], [sessions, nativeSessions]);
   const groups = useMemo(() => buildGroups(allSessions), [allSessions]);
@@ -333,7 +346,9 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
   const notLoggedInHint = notLoggedIn
     ? "未检测到 CodeBuddy IDE 登录态，将按新登录写入；切换后打开 IDE 即登录为目标账号。"
     : undefined;
-  const emptyHint = emptyStateHint(ideStatus, loadingSessions, sourceUid, dataRoot, hasCopyable);
+  const emptyHint = hasCopyable
+    ? `可复制 5.x 原生 ${nativeSessions.length} 条，旧版 ${sessions.filter((s) => s.hasHistory).length} 条。打开开关后选择会话。`
+    : nativeNotice || emptyStateHint(ideStatus, loadingSessions, sourceUid, dataRoot);
   /** 标题行状态图标：三态提示收进 tooltip，仅以图标色调区分正常/警告。 */
   const statusNotice = running
     ? {
@@ -357,19 +372,24 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
 
   // 「复制会话」tab 内容：勾选即意图，提交结果由底部摘要兜底确认。
   const copyTabContent = (
-    <SessionCopyTab
-      loading={loadingSessions}
-      hint={emptyHint}
-      hasCopyable={hasCopyable}
-      enabled={copyEnabled}
-      onEnabledChange={setCopyEnabled}
-      groups={groups}
-      selected={selected}
-      onToggleSession={toggleSession}
-      onToggleGroup={toggleGroup}
-      collapsed={collapsed}
-      onToggleCollapsed={toggleCollapsed}
-    />
+    <>
+      {hasCopyable && nativeNotice && (
+        <p role="status" className="break-all text-xs text-amber-700 dark:text-amber-400">{nativeNotice}</p>
+      )}
+      <SessionCopyTab
+        loading={loadingSessions}
+        hint={emptyHint}
+        hasCopyable={hasCopyable}
+        enabled={copyEnabled}
+        onEnabledChange={setCopyEnabled}
+        groups={groups}
+        selected={selected}
+        onToggleSession={toggleSession}
+        onToggleGroup={toggleGroup}
+        collapsed={collapsed}
+        onToggleCollapsed={toggleCollapsed}
+      />
+    </>
   );
 
   return (
@@ -417,7 +437,7 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
             </div>
           </div>
           <DialogDescription>
-            将把所选账号写入 CodeBuddy IDE；可选迁移旧版会话和 5.x 原生对话，并同步关联会话的新内容。5.x 对话会保留原工程目录及组员历史记录。
+            将切换 WorkBuddy Code（原 CodeBuddy IDE）的登录账号。可复制会话或同步已关联的内容。5.x 原生会话会保留原工程目录和组员记录。
           </DialogDescription>
         </DialogHeader>
 
@@ -527,13 +547,10 @@ function emptyStateHint(
   loading: boolean,
   sourceUid: string | null,
   dataRoot: string | null | undefined,
-  hasCopyable: boolean,
 ): string {
   if (loading) return "正在加载会话…";
-  if (hasCopyable) return "列表同时显示旧版会话与 5.x 原生对话；迁移后会保留原工程目录，并在目标账号下创建副本";
   if (status && !status.installed) return "未检测到 CodeBuddy IDE，请先安装并登录";
-  if (dataRoot === null) return "未找到 CodeBuddy IDE 数据目录，请先打开 IDE 并登录一次";
   if (!sourceUid) return "未检测到 CodeBuddy IDE 当前登录账号，请先在 IDE 中登录";
-  if (!hasCopyable) return "当前账号暂无可复制的会话（无含正文的历史）";
-  return "列表同时显示旧版会话与 5.x 原生对话；迁移后会保留原工程目录，并在目标账号下创建副本";
+  if (dataRoot === null) return "未找到 CodeBuddy IDE 数据目录，请先打开 IDE 并登录一次";
+  return "当前账号暂无可复制的会话（无含正文的历史）";
 }

@@ -46,9 +46,11 @@ pub fn links_preview_intl(target_acc: &Value) -> Result<Value, String> {
 }
 
 fn links_preview_for(flavor: IdeFlavor, target_acc: &Value) -> Result<Value, String> {
-    let root = codebuddy_ide_session::ide_data_root()
-        .ok_or_else(|| "未找到 CodeBuddy IDE 数据目录，无法同步会话".to_string())?;
     let source_uid = active_source_uid(flavor)?;
+    // A fresh WorkBuddy Code installation need not have the legacy extension store.
+    let Some(root) = codebuddy_ide_session::ide_data_root() else {
+        return codebuddy_native_session::links_preview(&source_uid, target_acc, link_variant(flavor));
+    };
     // 共用 `codebuddy_ide_session_links.json`：按组的 variant 过滤，国内版组不进国际版预览。
     let mut legacy = vscode_session_sync::links_preview_in_for_variant(
         CODEBUDDY_IDE_STORE,
@@ -103,12 +105,12 @@ pub(crate) fn sync_selected_for(
                 .to_string(),
         );
     }
-    let root = codebuddy_ide_session::ide_data_root()
-        .ok_or_else(|| "未找到 CodeBuddy IDE 数据目录，无法同步会话".to_string())?;
     let source_uid = active_source_uid(flavor)?;
     let (native, legacy): (Vec<_>, Vec<_>) = selections.iter().cloned().partition(|s| s.group_id.starts_with("native:"));
     let mut combined = json!({"synced":[],"skipped":[],"errors":[]});
     if !legacy.is_empty() {
+        let root = codebuddy_ide_session::ide_data_root()
+            .ok_or_else(|| "未找到 CodeBuddy IDE 旧版数据目录，无法同步旧版会话".to_string())?;
         let report = vscode_session_sync::sync_selected_in_for_variant(
             CODEBUDDY_IDE_STORE, &root, &SessionPaths::for_codebuddy_ide(), &source_uid,
             target_acc, &legacy, link_variant(flavor),

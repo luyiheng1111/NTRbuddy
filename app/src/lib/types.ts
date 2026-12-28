@@ -820,6 +820,7 @@ export interface GithubConfig {
   owner?: string;
   repo?: string;
   proxy?: string;
+  autoCheck?: boolean;
 }
 
 export interface UpdateInfo {
@@ -828,6 +829,8 @@ export interface UpdateInfo {
   latest?: string;
   latestTag?: string;
   hasUpdate?: boolean;
+  canInstall?: boolean;
+  checkedAt?: number;
   releaseName?: string;
   releaseUrl?: string;
   publishedAt?: string;
@@ -853,6 +856,8 @@ export type UpdatePhase =
 export interface UpdateSnapshot {
   phase: UpdatePhase;
   latest: string | null;
+  releaseUrl?: string | null;
+  canInstall?: boolean;
   percent: number | null;
   message: string | null;
   checkedAt: number | null;
@@ -1089,6 +1094,8 @@ export interface CodeBuddyNativeSessionList {
   sourceUid: string | null;
   sessions: CodeBuddyNativeSession[];
   dataRoot: string | null;
+  /** 仅报告本机索引或正文的读取情况，不包含会话正文。 */
+  notice?: string | null;
 }
 
 // ---------------------------------------------------------------------------

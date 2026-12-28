@@ -34,6 +34,7 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
 
   const phase = snapshot.phase;
   const targetVersion = snapshot.latest ?? "新版本";
+  const releaseUrl = snapshot.releaseUrl || GITHUB_RELEASE_URL;
   const percent = snapshot.percent;
   const busy = phase === "checking" || phase === "downloading";
   const error = actionError ?? snapshot.message ?? "未知更新错误";
@@ -56,7 +57,7 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
 
   /** 与托盘一致：已知目标版本则重试下载，否则重试检查。 */
   async function retry() {
-    if (snapshot.latest) {
+    if (snapshot.latest && snapshot.canInstall) {
       await startDownload();
       return;
     }
@@ -83,8 +84,9 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
   }
 
   async function openRelease() {
+    setActionError(null);
     try {
-      await openReleaseUrl(GITHUB_RELEASE_URL);
+      await openReleaseUrl(releaseUrl);
     } catch (e) {
       setActionError(api.asError(e));
     }
@@ -109,13 +111,15 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
             {phase === "error" && "拉取更新失败"}
           </DialogTitle>
           <DialogDescription>
-            {phase === "checking" && "正在检查 GitHub Release 中的签名更新包，请稍候。"}
+            {phase === "checking" && "正在从 GitHub 检查最新发布的版本。"}
             {phase === "downloading" &&
               "请不要关闭应用，更新包下载完成后由你决定何时重启安装。"}
             {(phase === "idle" || phase === "upToDate") &&
-              "没有发现高于当前版本的签名更新包。"}
+              "没有发现高于当前版本的正式发布。"}
             {phase === "available" &&
-              `发现新版本 v${targetVersion}，下载后由你决定何时重启安装。`}
+              (snapshot.canInstall
+                ? `可升级到 v${targetVersion}，下载后由你决定何时重启安装。`
+                : `NTRbuddy v${targetVersion} 已发布。请在 GitHub 下载适合当前系统的安装包并手动安装。`)}
             {phase === "readyToRestart" && "更新包已下载，重启应用后完成安装并生效。"}
             {phase === "error" && "自动更新未完成，你仍然可以从 GitHub Release 页面手动下载。"}
           </DialogDescription>
@@ -128,9 +132,9 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
           </div>
         )}
 
-        {phase === "available" && (
+        {phase === "available" && snapshot.canInstall && (
           <div className="rounded-md border p-3 text-sm">
-            v{targetVersion} 已确认可升级。点击下方按钮开始下载；下载在后台进行，可随时从托盘查看进度。
+            下载在后台进行，可随时从托盘查看进度。
           </div>
         )}
 
@@ -163,10 +167,13 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
         {phase === "error" && (
           <div className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
             <p className="text-destructive">{error}</p>
-            <p className="break-all text-xs text-muted-foreground">{GITHUB_RELEASE_URL}</p>
+            <p className="break-all text-xs text-muted-foreground">{releaseUrl}</p>
           </div>
         )}
 
+        {actionError && phase !== "error" && (
+          <p role="alert" className="break-words text-sm text-destructive">{actionError}</p>
+        )}
         <DialogFooter>
           {phase === "available" && (
             <>
@@ -174,10 +181,17 @@ export function UpdateInstallDialog({ open, onOpenChange }: UpdateInstallDialogP
                 关闭
               </Button>
               <DemoAction>
-                <Button onClick={() => void startDownload()}>
-                  <Download />
-                  下载更新包
-                </Button>
+                {snapshot.canInstall ? (
+                  <Button onClick={() => void startDownload()}>
+                    <Download />
+                    下载更新包
+                  </Button>
+                ) : (
+                  <Button onClick={() => void openRelease()}>
+                    <ExternalLink />
+                    打开 GitHub 下载页
+                  </Button>
+                )}
               </DemoAction>
             </>
           )}
