@@ -252,31 +252,58 @@ pub(crate) fn match_account_for_token(uid: Option<&str>, token: &str) -> Option<
 
 fn windows_image_stem(name: &str) -> &str {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
-    if file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if file.as_bytes().last_chunk::<4>().is_some_and(|ext| ext.eq_ignore_ascii_case(b".exe")) {
         file[..file.len() - 4].trim()
     } else {
         file
     }
 }
 
-/// 精确映像名：`CodeBuddy CN`（忽略 .exe / 路径 / 大小写）。
-#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+// Windows 显示名、安装目录和进程名可能分别沿用新旧品牌。
+const WINDOWS_CN_IDE_NAMES: &[&str] = &[
+    "CodeBuddy CN",
+    "WorkBuddy Code CN",
+    "WorkBuddyCode CN",
+    "WorkBuddyCodeCN",
+    "WorkBuddy Code",
+    "WorkBuddyCode",
+];
+
+fn is_cn_ide_name(name: &str) -> bool {
+    WINDOWS_CN_IDE_NAMES
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+}
+
 fn is_codebuddy_cn_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy CN")
+    is_cn_ide_name(windows_image_stem(name))
+}
+
+fn windows_cn_exe_names() -> impl Iterator<Item = String> {
+    WINDOWS_CN_IDE_NAMES
+        .iter()
+        .copied()
+        .chain(["CodeBuddy"])
+        .map(|name| format!("{name}.exe"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cn_quoted_exes() -> String {
+    windows_cn_exe_names()
+        .map(|exe| format!("'{exe}'"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn is_plain_codebuddy_image_name(name: &str) -> bool {
     windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
 }
 
-/// 路径是否含独立目录分量 `CodeBuddy CN`（安装目录，不是国际版 `CodeBuddy`）。
-fn path_contains_codebuddy_cn_dir(path: &str) -> bool {
-    path.split(['\\', '/'])
-        .any(|part| part.eq_ignore_ascii_case("CodeBuddy CN"))
+pub(super) fn path_contains_codebuddy_cn_dir(path: &str) -> bool {
+    path.split(['\\', '/']).any(is_cn_ide_name)
 }
 
-/// Windows CN 可执行文件：`CodeBuddy CN.exe`，或位于 `CodeBuddy CN\` 目录下的 `CodeBuddy.exe`。
-/// 国际版 `%LOCALAPPDATA%\Programs\CodeBuddy\CodeBuddy.exe` 不算。
+/// 旧 CodeBuddy.exe 必须位于国内版安装目录，避免命中国际版。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_cn_windows_exe(path: &str) -> bool {
     if is_codebuddy_cn_image_name(path) {
@@ -379,18 +406,15 @@ fn windows_cn_fallback_exe_candidates(
     drives: &[char],
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut push = |p: PathBuf| {
-        if !out.iter().any(|e| e == &p) {
-            out.push(p);
-        }
-    };
-    let folders = ["CodeBuddy CN"];
-    let exe_names = ["CodeBuddy CN.exe", "CodeBuddy.exe"];
+    let mut bases = std::collections::HashSet::new();
+    let exe_names: Vec<_> = windows_cn_exe_names().collect();
     let mut push_install = |base: PathBuf| {
-        for folder in folders {
-            for exe in exe_names {
-                push(base.join(folder).join(exe));
-            }
+        if !bases.insert(base.clone()) {
+            return;
+        }
+        for folder in WINDOWS_CN_IDE_NAMES {
+            let dir = base.join(folder);
+            out.extend(exe_names.iter().map(|exe| dir.join(exe)));
         }
     };
     if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
@@ -408,7 +432,7 @@ fn windows_cn_fallback_exe_candidates(
         if !letter.is_ascii_alphabetic() {
             continue;
         }
-        let root = format!("{letter}:");
+        let root = format!(r"{letter}:\");
         if let Some(user) = user {
             push_install(
                 PathBuf::from(&root)
@@ -449,16 +473,19 @@ fn is_existing_cn_exe(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_cn_cim_process_script() -> &'static str {
-    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-         Where-Object { $_.Name -eq 'CodeBuddy CN.exe' -or $_.Name -eq 'CodeBuddy.exe' } | \
-         ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
+fn windows_cn_cim_process_script() -> String {
+    format!(
+        "$names = @({}); Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
+         Where-Object {{ $names -contains $_.Name }} | \
+         ForEach-Object {{ '{{0}}|{{1}}|{{2}}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }}",
+        windows_cn_quoted_exes()
+    )
 }
 
 #[cfg(target_os = "windows")]
 fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
-    if let Some(stdout) = process::ps_output(windows_cn_cim_process_script(), 5) {
+    if let Some(stdout) = process::ps_output(&windows_cn_cim_process_script(), 5) {
         let rows: Vec<_> = process::parse_windows_process_rows(&stdout)
             .into_iter()
             .filter(|row| row.pid != self_pid && keep_windows_cn_row(row))
@@ -467,17 +494,20 @@ fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
             return rows;
         }
     }
-    let mut rows = Vec::new();
-    rows.extend(process::windows_tasklist_image_rows("CodeBuddy CN.exe"));
-    rows.extend(process::windows_tasklist_image_rows("CodeBuddy.exe"));
-    rows.into_iter()
-        .filter(|row| row.pid != self_pid && keep_windows_cn_row(row))
+    // 一次读取映像列表，避免对每个别名启动一次 tasklist。
+    let Some(out) = run_cmd("tasklist", &["/FO", "CSV", "/NH"], 5) else {
+        return Vec::new();
+    };
+    process::parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        // tasklist 不提供路径，无法判断单独的 CodeBuddy.exe 属于哪个档位。
+        .filter(|row| row.pid != self_pid && is_codebuddy_cn_image_name(&row.name))
         .collect()
 }
 
 #[cfg(target_os = "windows")]
 fn windows_cn_running_exe() -> Option<PathBuf> {
-    let stdout = process::ps_output(windows_cn_cim_process_script(), 5)?;
+    let stdout = process::ps_output(&windows_cn_cim_process_script(), 5)?;
     for row in process::parse_windows_process_rows(&stdout) {
         if !keep_windows_cn_row(&row) {
             continue;
@@ -493,50 +523,11 @@ fn windows_cn_running_exe() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn windows_cn_registry_exe_candidates() -> Vec<PathBuf> {
-    let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$out = @()
-$names = @('CodeBuddy CN.exe', 'CodeBuddy.exe')
-$appHives = @(
-  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths'
-)
-foreach ($hive in $appHives) {
-  foreach ($n in $names) {
-    $key = Join-Path $hive $n
-    $props = Get-ItemProperty -LiteralPath $key
-    if ($props) {
-      $def = $props.'(default)'
-      if ($def) { $out += [string]$def }
-      if ($props.Path) { $out += [string](Join-Path $props.Path $n) }
-    }
-  }
-}
-$unHives = @(
-  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
-)
-foreach ($hive in $unHives) {
-  Get-ChildItem -LiteralPath $hive | ForEach-Object {
-    $dn = $_.GetValue('DisplayName')
-    if (-not $dn) { return }
-    $dnl = [string]$dn
-    if ($dnl -match 'workbuddy-switch|wb-switch') { return }
-    if ($dnl -notmatch 'CodeBuddy CN') { return }
-    $icon = $_.GetValue('DisplayIcon')
-    if ($icon) { $out += [string]$icon }
-    $loc = $_.GetValue('InstallLocation')
-    if ($loc) {
-      $out += [string](Join-Path $loc 'CodeBuddy CN.exe')
-      $out += [string](Join-Path $loc 'CodeBuddy.exe')
-    }
-  }
-}
-$out | ForEach-Object { $_ }
-"#;
-    let Some(stdout) = process::ps_output(script, 8) else {
+    let script = process::registry_probe_for_exes(
+        &windows_cn_quoted_exes(),
+        r"^(?:CodeBuddy\s+CN|WorkBuddy\s*Code(?:\s*CN)?)\b",
+    );
+    let Some(stdout) = process::ps_output(&script, 8) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1176,7 +1167,7 @@ pub fn launch_codebuddy_cn() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let exe = windows_cn_exe_path_resolved().ok_or_else(|| {
-            "未找到 CodeBuddy CN 程序（尝试路径: %LOCALAPPDATA%\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe）。请在 Windows 上打开 CodeBuddy CN 后重试。".to_string()
+            "未找到 WorkBuddy Code（原 CodeBuddy CN）。请先在 Windows 上打开 IDE，再重试。".to_string()
         })?;
         if !is_existing_cn_exe(&exe) {
             return Err(format!(
@@ -1213,7 +1204,8 @@ pub fn status() -> Value {
     // `installed` 只表示"存在可运行的客户端"。数据目录存在不能算已安装——
     // 只读探测不再建目录（issue #91），残留空目录也不应误报「已接入」；
     // 是否有残留数据由 dataDir / dbExists 表达。
-    let installed = codebuddy_cn_app_path().is_some();
+    let app_path = codebuddy_cn_app_path();
+    let installed = app_path.is_some();
     let db_exists = db_path.as_ref().map(|p| p.exists()).unwrap_or(false);
     let running = is_codebuddy_cn_running();
     // 登录态 = `state.vscdb` 里是否存在会话 secret 行：只查 key、不解密（macOS 解密会弹
@@ -1239,7 +1231,7 @@ pub fn status() -> Value {
         "dataDir": data_dir.map(|p| p.to_string_lossy().to_string()),
         "dbPath": db_path.map(|p| p.to_string_lossy().to_string()),
         "dbExists": db_exists,
-        "appPath": codebuddy_cn_app_path().map(|p| p.to_string_lossy().to_string()),
+        "appPath": app_path.map(|p| p.to_string_lossy().to_string()),
         "activeAccountId": active_account_id,
         "activeAccountName": active_account_name,
         "detectedFrom": "state",

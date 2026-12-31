@@ -18,6 +18,7 @@ use crate::modules::config::{
 use crate::modules::variant::{codebuddy_domain_for, WbVariant};
 // 复用 process 模块带并发管道读取的正确实现；本地轮询版会在子进程输出
 // 超过 64KB（如 `ps -axo pid=,args=`）时因管道写满而死锁到超时。
+use crate::modules::codebuddy_cn_ide::path_contains_codebuddy_cn_dir;
 use crate::modules::process;
 use crate::modules::process::run_cmd_timeout as run_cmd;
 use crate::modules::vscode_cn_inject::{
@@ -289,12 +290,6 @@ fn is_codebuddy_ide_image_name(name: &str) -> bool {
 
 fn is_plain_codebuddy_image_name(name: &str) -> bool {
     windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
-}
-
-/// 路径是否含独立目录分量 `CodeBuddy CN`（国内 IDE，不是国际版 `CodeBuddy`）。
-fn path_contains_codebuddy_cn_dir(path: &str) -> bool {
-    path.split(['\\', '/'])
-        .any(|part| part.eq_ignore_ascii_case("CodeBuddy CN"))
 }
 
 /// Windows 国际 IDE：`CodeBuddy.exe`，且路径不含 `CodeBuddy CN`。

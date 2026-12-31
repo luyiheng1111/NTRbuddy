@@ -376,9 +376,11 @@ fn persist_workbuddy_exe(path: &Path, variant: WbVariant) {
 /// Windows：执行 PowerShell 并取 stdout。
 #[cfg(target_os = "windows")]
 pub(crate) fn ps_output(script: &str, timeout_secs: u64) -> Option<String> {
+    // Windows PowerShell 默认按控制台代码页输出，中文用户名会使实际安装路径失真。
+    let script = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); {script}");
     let out = run_cmd_timeout(
         "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
         timeout_secs,
     )?;
     Some(String::from_utf8_lossy(&out.stdout).to_string())
@@ -516,9 +518,14 @@ fn windows_registry_probe_script(variant: WbVariant) -> String {
         .collect();
     let app_names = quoted_exes.join(",");
     let display_match = variant.windows_image_names().join("|");
+    registry_probe_for_exes(&app_names, &display_match)
+}
+
+/// 参数只来自内置的映像名列表及显示名正则。
+pub(crate) fn registry_probe_for_exes(quoted_exes: &str, display_match: &str) -> String {
     WINDOWS_REGISTRY_PROBE_TEMPLATE
-        .replace("__APP_EXE_NAMES__", &app_names)
-        .replace("__DISPLAY_MATCH__", &display_match)
+        .replace("__APP_EXE_NAMES__", quoted_exes)
+        .replace("__DISPLAY_MATCH__", display_match)
 }
 
 #[cfg(target_os = "windows")]

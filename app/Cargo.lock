@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "codebuddy-ntr"
-version = "0.1.74"
+version = "0.1.75-rc.1"
 dependencies = [
  "axum",
  "libc",
@@ -5491,7 +5491,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-core"
-version = "0.1.74"
+version = "0.1.75-rc.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5518,7 +5518,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-server"
-version = "0.1.74"
+version = "0.1.75-rc.1"
 dependencies = [
  "axum",
  "rust-embed",
