@@ -128,7 +128,8 @@ pub fn save_github_config(cfg: &Value) -> std::io::Result<()> {
 }
 
 fn version_tuple(v: &str) -> Vec<i64> {
-    v.trim_start_matches('v')
+    let core = v.split_once('-').map_or(v, |(version, _)| version);
+    core.trim_start_matches('v')
         .split('.')
         .filter_map(|x| x.parse::<i64>().ok())
         .collect()
@@ -145,7 +146,8 @@ pub fn compare_versions(a: &str, b: &str) -> i64 {
             return if x > y { 1 } else { -1 };
         }
     }
-    0
+    // 同一版本的正式发布优先于预览包，避免将 rc 序号当成补丁号。
+    i64::from(b.contains('-')) - i64::from(a.contains('-'))
 }
 
 /// updater manifest 候选 URL（按优先级）。
